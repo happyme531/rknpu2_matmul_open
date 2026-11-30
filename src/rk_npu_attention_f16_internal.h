@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
@@ -81,6 +82,8 @@ struct Lock {
 struct Buffer {
     rk_npu_iommu_domain* domain=nullptr;
     rk_npu_mem mem{};
+    // Pooled page ownership, protected by the pool mutex.
+    uint32_t cache_references=0,active_references=0;
     Buffer()=default;
     Buffer(const Buffer&)=delete;
     Buffer& operator=(const Buffer&)=delete;
@@ -105,6 +108,22 @@ struct Buffer {
         check_sync(rk_npu_mem_sync(domain->ctx,&view,dir));
     }
     void zero(){std::memset(mem.vaddr,0,mem.size);}
+};
+struct PagePool : std::enable_shared_from_this<PagePool> {
+    Lease lease;
+    rk_npu_attention_f16_config cfg;
+    std::mutex mutex;
+    const uint64_t page_bytes;
+    uint64_t limit=0, allocated=0, allocated_bytes=0;
+    uint64_t cache_pages=0,active_pages=0,active_page_references=0;
+    std::vector<std::unique_ptr<Buffer>> free;
+    PagePool(rk_npu_iommu_domain* domain,const rk_npu_attention_f16_config& config)
+        :lease(domain),cfg(config),
+         page_bytes(uint64_t(cfg.kv_tile)*cfg.kv_heads*(2ull*cfg.head_dim+32)*2){}
+    std::shared_ptr<Buffer> borrow(uint32_t flags);
+    void recycle(Buffer* page) noexcept;
+    void account(const std::vector<std::shared_ptr<Buffer>>& pages,size_t first,
+        int cache_delta,int active_delta);
 };
 // Tail layout and ownership are independent of the shared native K/V. A
 // workspace slot may visit several layer caches with identical epoch values.
@@ -136,6 +155,15 @@ struct DirtySyncPolicy {
     int for_length(int length)const{return length>after?groups:0;}
 };
 DirtySyncPolicy experimental_dirty_sync_policy()noexcept;
+inline bool paged_kv(const rk_npu_attention_f16_config& cfg) {
+    return (cfg.flags & RK_NPU_ATTENTION_F16_PAGED_KV) != 0;
+}
+inline bool uses_stable_softmax(const rk_npu_attention_f16_config& cfg) {
+    return (cfg.flags & RK_NPU_ATTENTION_F16_STABLE_SOFTMAX) != 0;
+}
+inline int qk_tile(const rk_npu_attention_f16_config& cfg) {
+    return paged_kv(cfg) ? cfg.kv_tile : QK_CHANNEL_TILE;
+}
 struct Cache {
     Lease lease;
     rk_npu_attention_f16_config cfg;
@@ -148,6 +176,25 @@ struct Cache {
     uint64_t identity=next_identity();
     std::atomic<bool> busy{false};
     Buffer key,value;
+    const bool paged = paged_kv(cfg);
+    std::shared_ptr<PagePool> pool;
+    std::vector<std::shared_ptr<Buffer>> pages;
+    bool active=true;
+    size_t key_page_words()const{return size_t(cfg.kv_tile)*shape.key_dim;}
+    size_t value_page_words()const{return size_t(cfg.kv_tile)*n();}
+    Buffer& k_buffer(int block){return paged?*pages[block]:key;}
+    Buffer& v_buffer(int block){return paged?*pages[block]:value;}
+    size_t k_offset(int hi,int position)const{
+        return paged?(hi*key_page_words()+size_t(position%cfg.kv_tile)*shape.key_dim):
+            (size_t(hi)*capacity+position)*shape.key_dim;
+    }
+    size_t v_offset(int hi,int block)const{
+        return paged?(h()*key_page_words()+hi*value_page_words()):voffset(hi,block);
+    }
+    const uint16_t* v_data(int hi,int block)const{
+        return (paged?pages[block]->data():value.data())+v_offset(hi,block);
+    }
+    uint16_t* v_data(int hi,int block){return v_buffer(block).data()+v_offset(hi,block);}
     Tail tail;
     int length=0,capacity=0,blocks=0;
     bool poisoned=false,dirty_append=false;
@@ -156,17 +203,28 @@ struct Cache {
     // Magnitude bits are ordered for finite FP16. Track V on updates so a
     // stable run can bound each FP16 PV partial without rescanning the cache.
     uint16_t value_absmax[32]{};
-    explicit Cache(rk_npu_iommu_domain* d,const rk_npu_attention_f16_config& c,Shape s={}):lease(d),cfg(c),shape(s){
-        lut_exp=lut_exp && c.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX;
-        reserve(c.initial_capacity);
+    explicit Cache(rk_npu_iommu_domain* d,const rk_npu_attention_f16_config& c,Shape s={},
+        std::shared_ptr<PagePool> p={}):lease(d),cfg(c),shape(s),pool(std::move(p)){
+        lut_exp=lut_exp && uses_stable_softmax(c);
+        if(pool){
+            value_absmax_prefix.resize(h());
+            if(lut_exp){
+                value_total.resize(size_t(h())*shape.value_dim);
+                value_prefix.resize(value_total.size());
+            }
+        }else reserve(c.initial_capacity);
     }
+    ~Cache(){if(pool && !pages.empty())pool->account(pages,0,-1,active?-1:0);}
     int h()const{return shape.shared_kv?1:cfg.kv_heads;}
     int n()const{return shape.value_dim+32;}
     size_t voffset(int hi,int block)const{return size_t(hi*blocks+block)*n()*cfg.kv_tile;}
     void reserve(int requested);
+    void release_pages(size_t keep);
+    void set_active(bool value);
     void load(const uint16_t* k,const uint16_t* v,int count);
     void append(const uint16_t* k,const uint16_t* v,int count,double* reserve_time=nullptr);
     void truncate(int count);
+    void trim_reservation();
     void stage_tail(int span,Tail* scratch=nullptr);
     void write(int position,const uint16_t* k,const uint16_t* v,int source_stride,int source_position);
     void add_value_sum(const uint16_t* v,int count,int first);
@@ -180,7 +238,7 @@ struct Cache {
             value_prefix.data()+(size_t(span/32)*h()+hi)*shape.value_dim;
     }
     bool use_lut(const uint16_t* bounds=nullptr)const{
-        if(!lut_exp || cfg.flags!=RK_NPU_ATTENTION_F16_STABLE_SOFTMAX)return false;
+        if(!lut_exp || !uses_stable_softmax(cfg))return false;
         const float limit=lut_value_limit(cfg.kv_tile);
         for(int hi=0;hi<h();++hi)if(widen((bounds?bounds:value_absmax)[hi])>limit)return false;
         return true;
@@ -216,7 +274,7 @@ struct Graph {
     bool can_lut(const Cache& cache,const uint16_t* bounds=nullptr)const{
         // Long contexts can exceed the descriptor limit after adding DPU
         // exponent tasks. Keep the existing CPU path for those geometries.
-        return cfg.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX && cache.use_lut(bounds) &&
+        return uses_stable_softmax(cfg) && cache.use_lut(bounds) &&
             lut_tasks_fit(cfg,m,span,matmul_tasks,lut_split);
     }
     explicit Graph(rk_npu_iommu_domain* d,const rk_npu_attention_f16_config& c,int qr,int s,Cache& cache,Shape shape,Graph* reuse=nullptr,const uint16_t* bounds=nullptr,Tail* scratch=nullptr);
@@ -270,7 +328,7 @@ inline void compatible(const Workspace& w,const Cache& c){
     const bool shared=w.shape.shared_kv && c.shape.shared_kv;
     if(w.cfg.query_heads!=c.cfg.query_heads || (!shared && w.cfg.kv_heads!=c.cfg.kv_heads) ||
        w.cfg.head_dim!=c.cfg.head_dim || w.cfg.kv_tile!=c.cfg.kv_tile ||
-       c.cfg.max_capacity>w.cfg.max_capacity ||
+       paged_kv(w.cfg)!=c.paged || c.cfg.max_capacity>w.cfg.max_capacity ||
        w.shape.key_dim!=c.shape.key_dim || w.shape.value_dim!=c.shape.value_dim ||
        (!shared && w.shape.group!=c.shape.group) || w.shape.shared_kv!=c.shape.shared_kv ||
        w.shape.scale!=c.shape.scale)throw Error{RK_NPU_ERR_PARAM};
@@ -281,4 +339,15 @@ struct rk_npu_attention_f16_cache : rknpu2_matmul_open::attention::Cache {
 };
 struct rk_npu_attention_f16_workspace : rknpu2_matmul_open::attention::Workspace {
     using Workspace::Workspace;
+};
+struct rk_npu_attention_f16_pool {
+    std::shared_ptr<rknpu2_matmul_open::attention::PagePool> pool;
+};
+struct rk_npu_attention_f16_prefix {
+    std::shared_ptr<rknpu2_matmul_open::attention::PagePool> pool;
+    std::vector<std::shared_ptr<rknpu2_matmul_open::attention::Buffer>> pages;
+    std::vector<float> value_prefix;
+    std::vector<uint16_t> value_absmax_prefix;
+    int length;
+    bool lut_exp;
 };

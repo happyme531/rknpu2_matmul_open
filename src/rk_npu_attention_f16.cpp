@@ -25,14 +25,26 @@ void patch(Task& t,uint16_t target,uint16_t address,uint32_t v){
 }
 struct Matmul {
     std::vector<Task> build(rk_npu_iommu_domain* domain,const rk_npu_attention_f16_config& c,
-        int batch,int m,int n,int k,Buffer& a,Buffer& b,Buffer& out,int n_tile=0){
+        int batch,int m,int n,int k,Buffer& a,const Buffer* b,Buffer& out,int n_tile=0){
         rk_npu_matmul_f16_config cfg{};rk_npu_matmul_f16_config_init(&cfg,m,n,k,RK_NPU_FUSE_NONE);
         cfg.a_layout=RK_NPU_F16_A_LAYOUT_NATIVE_K8_M8;cfg.d_layout=RK_NPU_F16_D_LAYOUT_NATIVE_N8_M8;
         cfg.n_tile=n_tile;
         // Export independent register bodies; partition the mixed QK/PV graph
         // by KV head below, rather than splitting GEMM tasks across cores.
         cfg.core_mask=core_mask(c)&-core_mask(c);cfg.timeout_ms=c.timeout_ms;
-        std::vector<Task> result;check(detail::emit_f16_batch_tasks(domain,batch,&cfg,&a.mem,&b.mem,&out.mem,result));return result;
+        // In paged mode only generate a register template. All weight addresses
+        // are replaced by Graph::bind before the tasks can execute.
+        rk_npu_mem geometry{};
+        if(!b){
+            rk_npu_matmul_sizes sizes{};
+            check(rk_npu_matmul_f16_batch_query(batch,&cfg,&sizes));
+            geometry.size=sizes.weight_bytes;
+            geometry.ctx_id=domain->ctx->id;
+            geometry.iommu_domain_id=domain->id;
+        }
+        std::vector<Task> result;
+        check(detail::emit_f16_batch_tasks(domain,batch,&cfg,&a.mem,b?&b->mem:&geometry,&out.mem,result));
+        return result;
     }
 };
 
@@ -180,18 +192,18 @@ Graph::Graph(rk_npu_iommu_domain* d,const rk_npu_attention_f16_config& c,int qr,
     size_t scratch_size=0;
     if(lut && c.mask_mode==RK_NPU_ATTENTION_F16_CAUSAL)
         scratch_size=size_t(workers)*rows*shape.value_dim;
-    else if(!lut && c.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX && span>1024)
+    else if(!lut && uses_stable_softmax(c) && span>1024)
         scratch_size=size_t(4)*4*span;
     if(softmax_scratch.size()<scratch_size)softmax_scratch.resize(scratch_size);
-    Matmul qk;auto qt=qk.build(d,c,1,m,span,shape.key_dim,q,cache.key,score,std::min(span,QK_CHANNEL_TILE));
-    if(qt.size()!=size_t(ceil_div(span,QK_CHANNEL_TILE)))throw Error{RK_NPU_ERR_PARAM};
+    Matmul qk;auto qt=qk.build(d,c,1,m,span,shape.key_dim,q,cache.paged?nullptr:&cache.key,score,std::min(span,qk_tile(c)));
+    if(qt.size()!=size_t(ceil_div(span,qk_tile(c))))throw Error{RK_NPU_ERR_PARAM};
     const float bias=15300.6240234375f-1477.f*c.exp_shift;uint32_t bias_bits;std::memcpy(&bias_bits,&bias,4);
     std::vector<Task> all;
     std::vector<std::tuple<size_t,int,int,int>> relocs;
     for(int hi=0;hi<c.kv_heads;++hi)for(const auto& body:qt){
         auto t=body;
         const size_t offset=value(t.body[index(t,T_DPU,0x4020)])-score.mem.dma_addr;
-        const int first=offset/(m*2),channels=std::min(QK_CHANNEL_TILE,span-first);
+        const int first=offset/(m*2),channels=std::min(qk_tile(c),span-first);
         patch(t,T_CNA,0x1070,q.mem.dma_addr+size_t(hi)*m*shape.key_dim*2);
         patch(t,T_DPU,0x4020,score.mem.dma_addr+size_t(hi)*m*span*2+offset);
         if(c.flags==RK_NPU_ATTENTION_F16_FIXED_SHIFT_EXPERIMENTAL){
@@ -204,7 +216,8 @@ Graph::Graph(rk_npu_iommu_domain* d,const rk_npu_attention_f16_config& c,int qr,
         relocs.emplace_back(all.size(),0,hi,first);all.push_back(std::move(t));
     }
     auto pv=[&](int per_head,int length,bool is_tail){
-        Matmul mm;Buffer& weights=is_tail?static_cast<Buffer&>(scratch?*scratch:cache.tail):cache.value;
+        Matmul mm;const Buffer* weights=is_tail?static_cast<Buffer*>(scratch?scratch:&cache.tail):
+            (cache.paged?nullptr:&cache.value);
         Buffer& probabilities=lut?*exponent:score;
         auto pt=mm.build(d,c,per_head,m,shape.value_dim+1,length,probabilities,weights,partial);
         const size_t astride=size_t(m)*length*2,ostride=size_t(shape.value_dim+32)*m*2;
@@ -239,7 +252,7 @@ Graph::Graph(rk_npu_iommu_domain* d,const rk_npu_attention_f16_config& c,int qr,
     if(tail_length)pv(1,tail_length,true);
     tasks=int(all.size());if(tasks<1 || tasks>4095)throw Error{RK_NPU_ERR_PARAM};
     const int cores=__builtin_popcount(core_mask(c));
-    const bool stable=c.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX;
+    const bool stable=uses_stable_softmax(c);
     const bool causal_lut=lut && c.mask_mode==RK_NPU_ATTENTION_F16_CAUSAL;
     const int stages=stable?((causal_lut || lut_split)?3:2):1;
     if(cores==1 && !stable)task_count[0]=tasks;
@@ -285,8 +298,8 @@ void Graph::bind(Cache& c,const uint16_t* bounds,Tail* scratch){
     auto* cmd=static_cast<uint64_t*>(regs.mem.vaddr);
     for(auto b:bindings){
         const int head=shape.shared_kv?0:b.head;
-        uint64_t addr=b.kind==0?c.key.mem.dma_addr+(size_t(head)*c.capacity+b.block)*shape.key_dim*2:
-            b.kind==1?c.value.mem.dma_addr+c.voffset(head,b.block)*2:
+        uint64_t addr=b.kind==0?c.k_buffer(b.block/cfg.kv_tile).mem.dma_addr+c.k_offset(head,b.block)*2:
+            b.kind==1?c.v_buffer(b.block).mem.dma_addr+c.v_offset(head,b.block)*2:
                       tail.mem.dma_addr+size_t(head)*(shape.value_dim+32)*tail_length*2;
         if(addr>UINT32_MAX)throw Error{RK_NPU_ERR_DOMAIN};cmd[b.word]=E(T_CNA,0x1110,uint32_t(addr));
     }
@@ -414,7 +427,7 @@ double Graph::submit(int stage){
     [[maybe_unused]] uint32_t submitted_tasks=0;
     for(int physical=0;physical<3;++physical)if(s.core_mask&(1u<<physical)){
         const int slot=cores==3?physical+2:cores==2?logical:physical;
-        s.subcore_task[slot]=cfg.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX?
+        s.subcore_task[slot]=uses_stable_softmax(cfg)?
             rknpu_subcore_task{stage_start[stage][logical],stage_count[stage][logical]}:
             rknpu_subcore_task{task_start[logical],task_count[logical]};++logical;
         submitted_tasks+=s.subcore_task[slot].task_number;
@@ -890,7 +903,7 @@ void Graph::finish(void* output,int tensor_rows,int tensor_offset,bool half_outp
             std::copy_n(prefix,d,prefix_scratch);
             auto add=[&](float* dst,int pos){
                 const int inner=pos%cfg.kv_tile;
-                const auto* v=bound->value.data()+bound->voffset(h,pos/cfg.kv_tile);
+                const auto* v=bound->v_data(h,pos/cfg.kv_tile);
                 for(int c=0;c<d;++c){
                     const uint16_t raw=v[((size_t(c/16)*(cfg.kv_tile/32)+inner/32)*16+c%16)*32+inner%32];
 #ifdef ATTENTION_NEON
@@ -949,7 +962,7 @@ void Workspace::geometry(Cache& cache,int rows,int start,rk_npu_attention_f16_ti
     compatible(*this,cache);if(poisoned)throw Error{RK_NPU_ERR_SUBMIT};
     const int prefix=prefix_length(cfg,cache,rows,start);
     uint16_t bounds[32]{};
-    if(!full_causal_prefill && cfg.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX && cfg.mask_mode==RK_NPU_ATTENTION_F16_CAUSAL)
+    if(!full_causal_prefill && uses_stable_softmax(cfg) && cfg.mask_mode==RK_NPU_ATTENTION_F16_CAUSAL)
         cache.softmax_bounds(prefix,bounds);
     else std::copy_n(cache.value_absmax,cache.h(),bounds);
     const bool causal_prefill=full_causal_prefill && rows>1 && cfg.mask_mode==RK_NPU_ATTENTION_F16_CAUSAL;
@@ -959,9 +972,9 @@ void Workspace::geometry(Cache& cache,int rows,int start,rk_npu_attention_f16_ti
     // repacking a changing partial tail whenever capacity allows it.
     int span=align_up(causal_prefill && cfg.flags==RK_NPU_ATTENTION_F16_FIXED_SHIFT_EXPERIMENTAL?cache.length:prefix,32);
     const bool reuse_lut_span=rows>1 && !shape.shared_kv &&
-        cfg.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX &&
+        uses_stable_softmax(cfg) &&
         cfg.mask_mode==RK_NPU_ATTENTION_F16_CAUSAL && cache.use_lut(bounds);
-    if((causal_prefill || reuse_lut_span) && cfg.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX){
+    if((causal_prefill || reuse_lut_span) && uses_stable_softmax(cfg)){
         // GQA query() sizes scratch for this request's visible prefix, not
         // all preloaded KV. Reuse across its internal segments within that
         // bound; MLA's existing full-prefill path has a separate size query.
@@ -1001,11 +1014,11 @@ rk_npu_attention_f16_timings Workspace::run(Cache& cache,const uint16_t* query,i
         "query_heads", cfg.query_heads, "kv_heads", cfg.kv_heads,
         "head_dim", cfg.head_dim, "kv_length", cache.length,
         "kv_tile", cfg.kv_tile, "npu_mask", core_mask(cfg), "mask_mode", int(cfg.mask_mode),
-        "stable_softmax", cfg.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX);
+        "stable_softmax", uses_stable_softmax(cfg));
     if(!query || !output)throw Error{RK_NPU_ERR_PARAM};
     validate_mask(cfg,mask,rows,cache.length);auto begin=Clock::now();rk_npu_attention_f16_timings t{};
     geometry(cache,rows,start,t,tensor_rows?start+tensor_rows-tensor_offset:0);auto prepared=Clock::now();
-    const bool stable=cfg.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX;
+    const bool stable=uses_stable_softmax(cfg);
     protect_device([&]{
         if(!stable)graph->update_mask(start,mask,cache.length);auto masked=Clock::now();
         graph->pack_q(query,tensor_rows,tensor_offset);auto packed=Clock::now();
@@ -1036,21 +1049,22 @@ int query_engine(const rk_npu_attention_f16_config& config,const Shape& shape,
     if(capacity<32 || capacity%32 || capacity>c->max_capacity || rows<1 ||
        rows>c->max_query_rows || length<1 || length>capacity)return RK_NPU_ERR_PARAM;
     rk_npu_attention_f16_sizes result{};const int s=align_up(length,32),m=align_up(shape.group*rows,shape.row_alignment),n=shape.value_dim+32,h=c->kv_heads,physical=shape.shared_kv?1:h;
-    result.key_bytes=size_t(physical)*capacity*shape.key_dim*2;result.value_bytes=size_t(physical)*ceil_div(capacity,c->kv_tile)*n*c->kv_tile*2;
+    const size_t key_rows=paged_kv(config)?size_t(ceil_div(capacity,c->kv_tile))*c->kv_tile:capacity;
+    result.key_bytes=size_t(physical)*key_rows*shape.key_dim*2;result.value_bytes=size_t(physical)*ceil_div(capacity,c->kv_tile)*n*c->kv_tile*2;
     result.tail_bytes=size_t(physical)*n*(s%c->kv_tile)*2;result.query_bytes=size_t(h)*m*shape.key_dim*2;
     result.score_bytes=size_t(h)*m*s*2;
     // Stable masking is performed while the CPU reads raw scores; no native
     // mask tensor or DPU mask RDMA is used by either NPU submit.
-    result.mask_bytes=c->flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX || c->mask_mode==RK_NPU_ATTENTION_F16_NO_MASK?0:result.score_bytes;
+    result.mask_bytes=uses_stable_softmax(*c) || c->mask_mode==RK_NPU_ATTENTION_F16_NO_MASK?0:result.score_bytes;
     result.partial_bytes=size_t(h)*ceil_div(s,c->kv_tile)*n*m*2;result.output_bytes=size_t(c->query_heads)*rows*shape.value_dim*4;
     result.compute_length=s;result.physical_rows=m;result.active_core_mask=core_mask(*c);
     rk_npu_matmul_f16_config f{};rk_npu_matmul_f16_config_init(&f,m,s,shape.key_dim,RK_NPU_FUSE_NONE);
     f.a_layout=RK_NPU_F16_A_LAYOUT_NATIVE_K8_M8;f.d_layout=RK_NPU_F16_D_LAYOUT_NATIVE_N8_M8;f.core_mask=core_mask(*c)&-core_mask(*c);
-    f.n_tile=std::min(s,QK_CHANNEL_TILE);
+    f.n_tile=std::min(s,qk_tile(*c));
     rk_npu_matmul_sizes sizes{};int rc=rk_npu_matmul_f16_batch_query(h,&f,&sizes);if(rc)return rc;
     // Each graph binds whole grouped QK row tiles. The GQA entrypoint splits
     // logical query rows internally when native FP16 needs another M tile.
-    if(sizes.num_tasks!=h*ceil_div(s,QK_CHANNEL_TILE))return RK_NPU_ERR_PARAM;
+    if(sizes.num_tasks!=h*ceil_div(s,qk_tile(*c)))return RK_NPU_ERR_PARAM;
     result.tasks=sizes.num_tasks;
     for(int k=0;k<2;++k){const int count=k?s%c->kv_tile:s/c->kv_tile;
         if(!count)continue;f.N=shape.value_dim+1;f.K=k?count:c->kv_tile;f.n_tile=0;
@@ -1063,7 +1077,7 @@ int query_gqa(const rk_npu_attention_f16_config& cfg,int capacity,int rows,int l
     rk_npu_attention_f16_sizes& out,int& block_rows,bool pipeline){
     if(rows<1 || rows>cfg.max_query_rows)return RK_NPU_ERR_PARAM;
     const auto shape=gqa_shape(cfg);
-    const bool wide=cfg.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX &&
+    const bool wide=uses_stable_softmax(cfg) &&
         cfg.mask_mode==RK_NPU_ATTENTION_F16_NO_MASK && shape.group==1;
     // MHA has no grouped-query expansion. Keep larger native query tiles
     // when both CBUF geometry and the LUT descriptor budget allow them.
@@ -1085,7 +1099,7 @@ int query_gqa(const rk_npu_attention_f16_config& cfg,int capacity,int rows,int l
             out.compute_length%cfg.kv_tile:cfg.kv_tile-32;
         out.tail_bytes=uint64_t(cfg.kv_heads)*(cfg.head_dim+32)*tail*2;
     }
-    if(pipeline && cfg.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX && rows>block_rows){
+    if(pipeline && uses_stable_softmax(cfg) && rows>block_rows){
         out.query_bytes*=2;out.score_bytes*=2;out.mask_bytes*=2;
         out.partial_bytes*=2;out.tail_bytes*=2;
     }
@@ -1102,7 +1116,7 @@ void add_timings(rk_npu_attention_f16_timings& sum,const rk_npu_attention_f16_ti
     sum.compute_length=std::max(sum.compute_length,part.compute_length);sum.tasks+=part.tasks;
 }
 int Workspace::causal_rows(const Cache& cache,int rows,int start)const{
-    if(rows==1 || cfg.flags!=RK_NPU_ATTENTION_F16_STABLE_SOFTMAX || cfg.mask_mode!=RK_NPU_ATTENTION_F16_CAUSAL)
+    if(rows==1 || !uses_stable_softmax(cfg) || cfg.mask_mode!=RK_NPU_ATTENTION_F16_CAUSAL)
         return rows;
     struct Mode {
         bool lut=false,long_sequence=false;
@@ -1151,7 +1165,7 @@ void Workspace::prepare_gqa(Cache& cache,int rows,int start){
     const int length=prefix_length(cfg,cache,rows,start);
     int block_rows;rk_npu_attention_f16_sizes sizes{};
     check(query_gqa(cfg,cache.capacity,rows,length,sizes,block_rows,pipeline_enabled));
-    if(pipeline_enabled && cfg.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX && rows>block_rows){
+    if(pipeline_enabled && uses_stable_softmax(cfg) && rows>block_rows){
         prepare_pipeline(cache,rows,start,block_rows);return;
     }
     for(int first=0;first<rows;){
@@ -1167,7 +1181,7 @@ rk_npu_attention_f16_timings Workspace::run_gqa(Cache& cache,const uint16_t* que
     validate_mask(cfg,mask,rows,cache.length);const auto begin=Clock::now();
     const int length=prefix_length(cfg,cache,rows,start);int block_rows;rk_npu_attention_f16_sizes sizes{};
     check(query_gqa(cfg,cache.capacity,rows,length,sizes,block_rows,pipeline_enabled));
-    if(pipeline_enabled && cfg.flags==RK_NPU_ATTENTION_F16_STABLE_SOFTMAX && rows>block_rows){
+    if(pipeline_enabled && uses_stable_softmax(cfg) && rows>block_rows){
         const auto planned=Clock::now();
         auto t=run_pipeline(cache,query,rows,start,output,mask,half_output,block_rows);
         t.prepare_us+=elapsed(begin,planned);
@@ -1212,8 +1226,111 @@ int rk_npu_attention_f16_cache_create(rk_npu_iommu_domain* d,const rk_npu_attent
     return api([&]{*out=new rk_npu_attention_f16_cache(d,*c,gqa_shape(*c));});
 }
 void rk_npu_attention_f16_cache_free(rk_npu_attention_f16_cache* c){delete c;}
+int rk_npu_attention_f16_pool_create(rk_npu_iommu_domain* d,const rk_npu_attention_f16_config* c,
+    rk_npu_attention_f16_pool** out){
+    if(!out)return RK_NPU_ERR_PARAM;
+    *out=nullptr;
+    if(!d || !c || validate(*c) || !paged_kv(*c) || c->mask_mode!=RK_NPU_ATTENTION_F16_CAUSAL)
+        return RK_NPU_ERR_PARAM;
+    return api([&]{*out=new rk_npu_attention_f16_pool{std::make_shared<PagePool>(d,*c)};});
+}
+void rk_npu_attention_f16_pool_free(rk_npu_attention_f16_pool* p){delete p;}
+int rk_npu_attention_f16_pool_add_capacity(rk_npu_attention_f16_pool* p,uint64_t pages){
+    if(!p || !pages)return RK_NPU_ERR_PARAM;
+    auto& pool=*p->pool;
+    std::lock_guard lock(pool.mutex);
+    if(pool.allocated || pages>UINT64_MAX-pool.limit)return RK_NPU_ERR_PARAM;
+    pool.limit+=pages;
+    return RK_NPU_OK;
+}
+int rk_npu_attention_f16_pool_get_info(rk_npu_attention_f16_pool* p,rk_npu_attention_f16_pool_info* out){
+    if(!p || !out)return RK_NPU_ERR_PARAM;
+    auto& pool=*p->pool;
+    std::lock_guard lock(pool.mutex);
+    *out={pool.limit,pool.allocated,pool.free.size(),pool.allocated_bytes,
+        pool.page_bytes,pool.cache_pages,pool.active_pages,pool.active_page_references};
+    return RK_NPU_OK;
+}
+int rk_npu_attention_f16_cache_create_pooled(rk_npu_attention_f16_pool* p,rk_npu_attention_f16_cache** out){
+    if(!out)return RK_NPU_ERR_PARAM;
+    *out=nullptr;
+    if(!p)return RK_NPU_ERR_PARAM;
+    return api([&]{
+        const auto& pool=p->pool;
+        auto cache=std::make_unique<rk_npu_attention_f16_cache>(pool->lease.domain,pool->cfg,
+            gqa_shape(pool->cfg),pool);
+        const int tail_rows=std::min(pool->cfg.max_capacity,pool->cfg.kv_tile-32);
+        cache->tail.ensure(pool->lease.domain,uint64_t(cache->h())*cache->n()*tail_rows*2);
+        *out=cache.release();
+    });
+}
+int rk_npu_attention_f16_cache_trim_reservation(rk_npu_attention_f16_cache* c){
+    if(!c || !c->pool)return RK_NPU_ERR_PARAM;
+    return api([&]{Lock lock(c->busy);c->trim_reservation();});
+}
+int rk_npu_attention_f16_cache_set_active(rk_npu_attention_f16_cache* c,int active){
+    if(!c || !c->pool)return RK_NPU_ERR_PARAM;
+    return api([&]{Lock lock(c->busy);c->set_active(active!=0);});
+}
+int rk_npu_attention_f16_prefix_capture(rk_npu_attention_f16_cache* c,int length,
+    rk_npu_attention_f16_prefix** out){
+    if(!out)return RK_NPU_ERR_PARAM;
+    *out=nullptr;
+    if(!c || !c->pool || length<=0 || length%c->cfg.kv_tile)return RK_NPU_ERR_PARAM;
+    return api([&]{
+        Lock lock(c->busy);
+        if(c->poisoned || length>c->length)throw Error{RK_NPU_ERR_PARAM};
+        auto prefix=std::make_unique<rk_npu_attention_f16_prefix>();
+        prefix->pool=c->pool;
+        prefix->length=length;
+        prefix->lut_exp=c->lut_exp;
+        const size_t rows=size_t(length/32+1)*c->h();
+        prefix->pages.assign(c->pages.begin(),c->pages.begin()+length/c->cfg.kv_tile);
+        prefix->value_absmax_prefix.assign(c->value_absmax_prefix.begin(),c->value_absmax_prefix.begin()+rows);
+        if(c->lut_exp)prefix->value_prefix.assign(c->value_prefix.begin(),c->value_prefix.begin()+rows*c->shape.value_dim);
+        *out=prefix.release();
+    });
+}
+void rk_npu_attention_f16_prefix_free(rk_npu_attention_f16_prefix* p){delete p;}
+int rk_npu_attention_f16_prefix_restore(rk_npu_attention_f16_cache* c,
+    const rk_npu_attention_f16_prefix* p,int length){
+    if(!c || !p || c->pool!=p->pool || c->lut_exp!=p->lut_exp ||
+       length<=0 || length>p->length || length%c->cfg.kv_tile)return RK_NPU_ERR_PARAM;
+    return api([&]{
+        Lock lock(c->busy);
+        if(c->poisoned || c->length)throw Error{RK_NPU_ERR_PARAM};
+        const int blocks=length/c->cfg.kv_tile;
+        const size_t rows=size_t(length/32+1)*c->h();
+        // Prepare all allocations before publishing the new page table.
+        std::vector<std::shared_ptr<Buffer>> pages(p->pages.begin(),p->pages.begin()+blocks);
+        std::vector<uint16_t> bounds(p->value_absmax_prefix.begin(),p->value_absmax_prefix.begin()+rows);
+        std::vector<float> sums;
+        if(c->lut_exp)sums.assign(p->value_prefix.begin(),p->value_prefix.begin()+rows*c->shape.value_dim);
+        c->release_pages(0);
+        c->pages.swap(pages);
+        c->pool->account(c->pages,0,1,c->active?1:0);
+        c->value_absmax_prefix.swap(bounds);
+        c->value_prefix.swap(sums);
+        std::copy_n(c->value_absmax_prefix.end()-c->h(),c->h(),c->value_absmax);
+        if(c->lut_exp)std::copy_n(c->value_prefix.end()-c->value_total.size(),
+            c->value_total.size(),c->value_total.begin());
+        c->blocks=blocks;
+        c->length=c->capacity=length;
+        c->dirty_append=false;
+        c->tail.epoch=~uint64_t(0);
+        ++c->epoch;
+        ++c->generation;
+    });
+}
 int rk_npu_attention_f16_cache_get_info(rk_npu_attention_f16_cache* c,rk_npu_attention_f16_cache_info* out){
-    if(!c || !out)return RK_NPU_ERR_PARAM;return api([&]{Lock lock(c->busy);*out={c->length,c->capacity,c->cfg.max_capacity,c->key.mem.size,c->value.mem.size,c->tail.mem.size,c->generation};});
+    if(!c || !out)return RK_NPU_ERR_PARAM;
+    return api([&]{
+        Lock lock(c->busy);
+        const uint64_t page_heads=c->pages.size()*c->h();
+        const uint64_t key_bytes=c->paged?page_heads*c->key_page_words()*2:c->key.mem.size;
+        const uint64_t value_bytes=c->paged?page_heads*c->value_page_words()*2:c->value.mem.size;
+        *out={c->length,c->capacity,c->cfg.max_capacity,key_bytes,value_bytes,c->tail.mem.size,c->generation};
+    });
 }
 int rk_npu_attention_f16_cache_reserve(rk_npu_ctx* ctx,rk_npu_attention_f16_cache* c,int capacity){
     if(!c)return RK_NPU_ERR_PARAM;return api([&]{context(ctx,c->lease.domain);Lock lock(c->busy);c->reserve(capacity);});

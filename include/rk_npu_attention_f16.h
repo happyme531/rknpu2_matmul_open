@@ -12,6 +12,9 @@ extern "C" {
 /* NPU QK/PV with stable row-max centering and native LUT exponential.
  * CPU exponential is used when the FP16 PV bound or task limit requires it. */
 #define RK_NPU_ATTENTION_F16_STABLE_SOFTMAX 2u
+/* Combine with STABLE_SOFTMAX on both cache and workspace. A KV page holds
+ * kv_tile tokens for all heads. Each page has its own device allocation. */
+#define RK_NPU_ATTENTION_F16_PAGED_KV 4u
 typedef enum {
     RK_NPU_ATTENTION_F16_CAUSAL = 0,
     RK_NPU_ATTENTION_F16_NO_MASK = 1,
@@ -38,7 +41,7 @@ typedef struct {
     uint32_t core_mask;       /* 1/2/4, dual 3, triple 7; 0 means 1.
                               * At least one KV head per selected core. */
     uint32_t timeout_ms;
-    uint32_t flags;           /* select FIXED_SHIFT_EXPERIMENTAL or STABLE_SOFTMAX */
+    uint32_t flags;           /* numerical mode and optional PAGED_KV */
     float exp_shift;
     rk_npu_attention_f16_mask_mode mask_mode;
     float softmax_scale;      /* positive; zero selects 1/sqrt(head_dim) */
@@ -63,6 +66,12 @@ typedef struct {
 } rk_npu_attention_f16_timings;
 typedef struct rk_npu_attention_f16_cache rk_npu_attention_f16_cache;
 typedef struct rk_npu_attention_f16_workspace rk_npu_attention_f16_workspace;
+typedef struct rk_npu_attention_f16_pool rk_npu_attention_f16_pool;
+typedef struct rk_npu_attention_f16_prefix rk_npu_attention_f16_prefix;
+typedef struct {
+    uint64_t max_pages, allocated_pages, free_pages, allocated_bytes;
+    uint64_t page_bytes, cache_pages, active_pages, active_page_references;
+} rk_npu_attention_f16_pool_info;
 
 /* Defaults describe Hq/Hkv=32/8,d128. flags defaults to zero: opt in explicitly. */
 void rk_npu_attention_f16_config_init(rk_npu_attention_f16_config* cfg);
@@ -89,19 +98,46 @@ int rk_npu_attention_f16_query(const rk_npu_attention_f16_config* cfg,
 int rk_npu_attention_f16_cache_create(rk_npu_iommu_domain* domain,
     const rk_npu_attention_f16_config* cfg, rk_npu_attention_f16_cache** out);
 void rk_npu_attention_f16_cache_free(rk_npu_attention_f16_cache* cache);
+/* One causal paged layout and domain per pool. Cache and prefix handles
+ * retain the pool and its domain. The caller's ctx must outlive all handles.
+ * Add page budget during model loading, before borrowing any pages. */
+int rk_npu_attention_f16_pool_create(rk_npu_iommu_domain* domain,
+    const rk_npu_attention_f16_config* cfg, rk_npu_attention_f16_pool** out);
+void rk_npu_attention_f16_pool_free(rk_npu_attention_f16_pool* pool);
+int rk_npu_attention_f16_pool_add_capacity(rk_npu_attention_f16_pool* pool, uint64_t pages);
+int rk_npu_attention_f16_pool_get_info(rk_npu_attention_f16_pool* pool,
+    rk_npu_attention_f16_pool_info* info);
+int rk_npu_attention_f16_cache_create_pooled(rk_npu_attention_f16_pool* pool,
+    rk_npu_attention_f16_cache** out);
+/* Pooled caches start active. Mark parked caches inactive to account for their
+ * pages separately. Active page references count aliases; page counts do not. */
+int rk_npu_attention_f16_cache_set_active(rk_npu_attention_f16_cache* cache, int active);
+/* Drop reserved pages beyond the committed length without touching live KV. */
+int rk_npu_attention_f16_cache_trim_reservation(rk_npu_attention_f16_cache* cache);
+/* Capture or restore a nonempty, whole-page prefix. Restore may select fewer
+ * pages than were captured. Restoring requires an empty cache in the same pool.
+ * Truncating a shared page to a partial page returns ERR_PARAM. */
+int rk_npu_attention_f16_prefix_capture(rk_npu_attention_f16_cache* cache, int length,
+    rk_npu_attention_f16_prefix** out);
+void rk_npu_attention_f16_prefix_free(rk_npu_attention_f16_prefix* prefix);
+int rk_npu_attention_f16_prefix_restore(rk_npu_attention_f16_cache* cache,
+    const rk_npu_attention_f16_prefix* prefix, int length);
 int rk_npu_attention_f16_cache_get_info(rk_npu_attention_f16_cache* cache,
     rk_npu_attention_f16_cache_info* info);
-/* Native KV survives reserve; automatic geometric growth is bounded by max_capacity. */
+/* Native KV survives reserve. Contiguous caches grow geometrically on append;
+ * paged caches add whole pages. Both respect max_capacity (in logical tokens). */
 int rk_npu_attention_f16_cache_reserve(rk_npu_ctx* ctx,
     rk_npu_attention_f16_cache* cache, int capacity);
-/* K/V are compact [kv_heads,length,head_dim]. length=0 accepts NULL pointers. */
+/* K/V are compact [kv_heads,length,head_dim]. length=0 accepts NULL pointers
+ * and releases all KV pages of a paged cache. */
 int rk_npu_attention_f16_cache_load(rk_npu_ctx* ctx,
     rk_npu_attention_f16_cache* cache, const uint16_t* k, const uint16_t* v, int length);
 /* K/V are compact [kv_heads,count,head_dim]; NULL is accepted only for count=0. */
 int rk_npu_attention_f16_cache_append(rk_npu_ctx* ctx,
     rk_npu_attention_f16_cache* cache, const uint16_t* k, const uint16_t* v, int count);
-/* Retain a prefix, 0<=length<=current length, without copying retained K/V or
- * changing capacity. Requires STABLE_SOFTMAX. Native LUT masking clears discarded
+/* Retain a prefix, 0<=length<=current length, without copying retained K/V.
+ * Paged caches free trailing whole pages on shortening. Requires STABLE_SOFTMAX.
+ * Native LUT masking clears discarded
  * V/denominator rows; CPU masking excludes them. Tail staging is invalidated.
  * A poisoned cache still requires cache_load before reuse. */
 int rk_npu_attention_f16_cache_truncate(rk_npu_attention_f16_cache* cache, int length);
