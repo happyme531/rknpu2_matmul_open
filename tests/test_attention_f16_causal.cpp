@@ -1,4 +1,5 @@
 #include "rk_npu_attention_f16.h"
+#include "../src/rk_npu_attention_f16_internal.h"
 #include "mla_f16_test_utils.h"
 #include <algorithm>
 #include <cmath>
@@ -225,6 +226,14 @@ void bulk_checkpoint_case(Device& dev, int start) {
     }
 }
 void cpu() {
+    rk_npu_attention_f16_config invalid;
+    rk_npu_attention_f16_config_init(&invalid);
+    rk_npu_attention_f16_sizes unused{};
+    for (uint32_t mode : {0u, RK_NPU_ATTENTION_F16_FIXED_SHIFT_EXPERIMENTAL}) {
+        invalid.flags = mode | RK_NPU_ATTENTION_F16_PAGED_KV;
+        require(rk_npu_attention_f16_query(&invalid, 32, 1, 1, &unused) == RK_NPU_ERR_PARAM,
+                "paged cache requires stable softmax");
+    }
     auto* c = reinterpret_cast<rk_npu_attention_f16_cache*>(1);
     auto* w = reinterpret_cast<rk_npu_attention_f16_workspace*>(1);
     require(rk_npu_attention_f16_run(nullptr, nullptr, c, nullptr, 1, 0, nullptr, nullptr, nullptr) == RK_NPU_ERR_PARAM, "null workspace");
@@ -265,6 +274,148 @@ void preloaded_prefix_case(Device& dev, bool lut) {
         std::printf("PASS preloaded_prefix lut=%d start=%d compute_length=%d high_future_AR_exact=1\n",int(lut),start,t.compute_length);
     }
 }
+// Exercise page reuse after a speculative suffix is discarded. The contiguous
+// cache sees the same inputs and supplies the numerical reference.
+void paged_case(Device& dev, int tile, bool lut) {
+    setenv("RK_NPU_ATTN_LUT_EXP", lut ? "1" : "0", 1);
+    rk_npu_attention_f16_config c;
+    rk_npu_attention_f16_config_init(&c);
+    c.flags = RK_NPU_ATTENTION_F16_STABLE_SOFTMAX;
+    c.query_heads = 4; c.kv_heads = 2; c.head_dim = 32; c.core_mask = 3;
+    c.kv_tile = tile; c.initial_capacity = 32; c.max_capacity = tile + 32;
+    c.max_query_rows = 33;
+    auto paged = c;
+    paged.flags |= RK_NPU_ATTENTION_F16_PAGED_KV;
+    auto contiguous = cache(dev, c), pages = cache(dev, paged);
+    auto cw = work(dev, c), pw = work(dev, paged);
+    const int prefix = tile - 1, width = c.kv_heads * c.head_dim;
+    auto pk = data(prefix * width, 5, .5f), pv = data(pk.size(), 11, .7f);
+    for (auto kv : {contiguous.get(), pages.get()})
+        check(rk_npu_attention_f16_cache_load(dev.ctx, kv, pk.data(), pv.data(), prefix));
+    require(rk_npu_attention_f16_prepare_query(dev.ctx, cw.get(), pages.get(), 1, 0)
+        == RK_NPU_ERR_PARAM, "workspace accepted incompatible KV layout");
+    for (int pass : {0, 1}) {
+        constexpr int rows = 33;
+        auto q = data(rows * c.query_heads * c.head_dim, 7 + pass, .6f);
+        auto k = data(rows * width, 19 + pass, .5f);
+        auto v = data(k.size(), 29 + pass, .4f);
+        if (pass == 0) check(rk_npu_attention_f16_cache_reserve(dev.ctx, pages.get(), c.max_capacity));
+        require(execute(dev, c, contiguous.get(), cw.get(), true, q, k, v, rows, prefix) ==
+                execute(dev, paged, pages.get(), pw.get(), true, q, k, v, rows, prefix),
+                "cross-page prefill differs from contiguous KV");
+        rk_npu_attention_f16_sizes sizes{};
+        check(rk_npu_attention_f16_query(&paged, c.max_capacity, rows, c.max_capacity, &sizes));
+        const auto full = info(pages.get());
+        require(full.capacity == c.max_capacity && full.length == full.capacity &&
+                full.key_bytes == sizes.key_bytes && full.value_bytes == sizes.value_bytes &&
+                full.key_bytes == uint64_t(2 * tile * width) * sizeof(uint16_t),
+                "partial final page accounting");
+        require(rk_npu_attention_f16_cache_append(dev.ctx, pages.get(), k.data(), v.data(), 1)
+                == RK_NPU_ERR_NOMEM, "append past logical limit");
+        for (auto kv : {contiguous.get(), pages.get()})
+            check(rk_npu_attention_f16_cache_truncate(kv, prefix));
+        const auto kept = info(pages.get());
+        require(kept.length == prefix && kept.capacity == tile &&
+                2 * kept.key_bytes == full.key_bytes && 2 * kept.value_bytes == full.value_bytes,
+                "truncate did not release the trailing page");
+    }
+    check(rk_npu_attention_f16_cache_load(dev.ctx, pages.get(), nullptr, nullptr, 0));
+    const auto empty = info(pages.get());
+    require(empty.length == 0 && empty.capacity == 0 && !empty.key_bytes && !empty.value_bytes,
+            "reset retained KV pages");
+    check(rk_npu_attention_f16_cache_load(dev.ctx, contiguous.get(), nullptr, nullptr, 0));
+    auto q = data(c.query_heads * c.head_dim, 71, .5f);
+    auto k = data(width, 17, .6f), v = data(width, 23, .4f);
+    require(execute(dev, c, contiguous.get(), cw.get(), false, q, k, v, 1, 0) ==
+            execute(dev, paged, pages.get(), pw.get(), false, q, k, v, 1, 0),
+            "decode after paged reset");
+    std::printf("PASS paged KV tile=%d lut=%d cross-page prefill, truncate/replay, reset/decode\n",
+                tile, int(lut));
+}
+void pooled_case(Device& dev, int tile, bool lut) {
+    setenv("RK_NPU_ATTN_LUT_EXP", lut ? "1" : "0", 1);
+    rk_npu_attention_f16_config cfg;
+    rk_npu_attention_f16_config_init(&cfg);
+    cfg.query_heads = 4;
+    cfg.kv_heads = 2;
+    cfg.head_dim = 128;
+    cfg.kv_tile = tile;
+    cfg.max_capacity = 3 * tile;
+    cfg.flags = RK_NPU_ATTENTION_F16_STABLE_SOFTMAX | RK_NPU_ATTENTION_F16_PAGED_KV;
+    rk_npu_attention_f16_pool* raw = nullptr;
+    check(rk_npu_attention_f16_pool_create(dev.domain, &cfg, &raw));
+    std::unique_ptr<rk_npu_attention_f16_pool, decltype(&rk_npu_attention_f16_pool_free)>
+        pool(raw, rk_npu_attention_f16_pool_free);
+    check(rk_npu_attention_f16_pool_add_capacity(raw, 3));
+    auto used = [&] {
+        rk_npu_attention_f16_pool_info usage{};
+        check(rk_npu_attention_f16_pool_get_info(raw, &usage));
+        return usage.allocated_pages - usage.free_pages;
+    };
+    auto pooled = [&] {
+        rk_npu_attention_f16_cache* out = nullptr;
+        check(rk_npu_attention_f16_cache_create_pooled(raw, &out));
+        return Cache(out, rk_npu_attention_f16_cache_free);
+    };
+    const int width = cfg.kv_heads * cfg.head_dim, rows = 2 * tile;
+    auto pk = data(rows * width, 13, .5f), pv = data(rows * width, 23, .6f);
+    auto source = pooled();
+    check(rk_npu_attention_f16_cache_append(dev.ctx, source.get(), pk.data(), pv.data(), rows));
+    rk_npu_attention_f16_page* saved[2]{};
+    for (int i : {0, 1}) check(rk_npu_attention_f16_page_seal(source.get(), i, &saved[i]));
+    source.reset();
+    auto a = pooled(), b = pooled();
+    for (auto* slot : {a.get(), b.get()})
+        check(rk_npu_attention_f16_cache_attach_pages(slot, saved, 2));
+    require(used() == 2, "fork duplicated KV pages");
+    // Compare the public query against independently loaded contiguous KV.
+    auto cold_cfg = cfg;
+    cold_cfg.flags = RK_NPU_ATTENTION_F16_STABLE_SOFTMAX;
+    auto cold = cache(dev, cold_cfg);
+    auto cw = work(dev, cold_cfg), w = work(dev, cfg);
+    auto q = data(cfg.query_heads * cfg.head_dim, 5, .6f);
+    check(rk_npu_attention_f16_cache_load(dev.ctx, cold.get(), pk.data(), pv.data(), rows));
+    auto run = [&](auto* slot, auto* workspace, int pos) {
+        std::vector<float> logits(q.size());
+        check(rk_npu_attention_f16_run(dev.ctx, workspace, slot, q.data(), 1, pos,
+            logits.data(), nullptr, nullptr));
+        return logits;
+    };
+    const int history = tile / 2 + 7;
+    require(run(a.get(), w.get(), history) == run(cold.get(), cw.get(), history),
+            "attached historical first-page query differs");
+    for (int pass : {0, 1}) {
+        auto* slot = pass ? b.get() : a.get();
+        auto k = data(width, 19 + pass, .5f), v = data(width, 29 + pass, .4f);
+        require(execute(dev, cfg, slot, w.get(), false, q, k, v, 1, rows) ==
+                execute(dev, cold_cfg, cold.get(), cw.get(), false, q, k, v, 1, rows),
+                "attached fork differs from contiguous decode");
+        check(rk_npu_attention_f16_cache_truncate(cold.get(), rows));
+        check(rk_npu_attention_f16_cache_truncate(slot, rows));
+    }
+    require(rk_npu_attention_f16_cache_truncate(a.get(), tile + 47) == RK_NPU_ERR_PARAM,
+            "partial truncate of shared page accepted");
+    b.reset();
+    auto scratch = pooled();
+    require(rk_npu_attention_f16_cache_reserve(dev.ctx, scratch.get(), 2 * tile) == RK_NPU_ERR_NOMEM &&
+            used() == 2 && info(scratch.get()).capacity == 0, "failed reservation leaked a page");
+    rk_npu_attention_f16_page_free(saved[1]);
+    check(rk_npu_attention_f16_cache_truncate(a.get(), tile + 47));
+    check(rk_npu_attention_f16_cache_truncate(cold.get(), tile + 47));
+    require(run(a.get(), w.get(), tile + 46) == run(cold.get(), cw.get(), tile + 46),
+            "truncated attached page differs from contiguous KV");
+    a.reset();
+    require(used() == 1, "detached page lifetime mismatch");
+    require(rk_npu_attention_f16_cache_reserve(dev.ctx, scratch.get(), 3 * tile) == RK_NPU_ERR_NOMEM,
+            "borrowed more than pool capacity");
+    rk_npu_attention_f16_page_free(saved[0]);
+    check(rk_npu_attention_f16_cache_reserve(dev.ctx, scratch.get(), 3 * tile));
+    require(used() == 3, "released page unavailable at pool limit");
+    check(rk_npu_attention_f16_cache_trim_reservation(scratch.get()));
+    require(used() == 0, "pooled pages leaked");
+    std::printf("PASS sealed pages tile=%d lut=%d two forks, historical query, truncate and recycle\n",
+                tile, int(lut));
+}
 void board() {
     // run_board.py retains this FD across exec; reuse its lowlevel lock.
     std::unique_ptr<mla_test::BoardLock> lowlevel;
@@ -273,6 +424,9 @@ void board() {
     else lowlevel.reset(new mla_test::BoardLock("/tmp/rknpu_lowlevel_submit.lock"));
     mla_test::BoardLock legacy("/tmp/rk3588_npu_submit.lock");
     Device dev;
+    paged_case(dev, 256, false);
+    paged_case(dev, 512, true);
+    for (int tile : {128, 256, 512}) for (bool lut : {true, false}) pooled_case(dev, tile, lut);
     for(bool lut:{true,false})preloaded_prefix_case(dev,lut);
     batch_case(dev, "C7_small", 5, 8, 256, 16, 4, true, 0);
     for (int core : {1, 3}) batch_case(dev, "C7_small_core", 5, 8, 256, 16, 4, true, 0, core);

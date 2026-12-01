@@ -437,6 +437,12 @@ void boolean(mla_test::Device& dev){
         mask.query_stride=stride;mask.key_stride=2;mask.query_offset=3;
         auto expected=f.run(dev,serial.get(),c.get(),nullptr,&mask);
         same(expected,f.run(dev,pipeline.get(),c.get(),nullptr,&mask));
+        auto paged_cfg=f.cfg;
+        paged_cfg.flags |= RK_NPU_ATTENTION_F16_PAGED_KV;
+        auto pages=cache(dev,paged_cfg);
+        auto paged_pipeline=work(dev,paged_cfg,true);
+        f.load(dev,pages.get(),f.v);
+        same(expected,f.run(dev,paged_pipeline.get(),pages.get(),nullptr,&mask));
         const auto bytes=mask.bytes;mask.bytes=1;std::vector<float> output(f.q.size(),123);
         require(rk_npu_attention_f16_run(dev.ctx,pipeline.get(),c.get(),f.q.data(),f.rows,f.start,
             output.data(),nullptr,&mask)==RK_NPU_ERR_PARAM,"pipeline mask validated before writes");
