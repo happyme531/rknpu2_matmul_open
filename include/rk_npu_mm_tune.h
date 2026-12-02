@@ -71,7 +71,7 @@ int rk_npu_mm_strategy_default(const rk_npu_mm_autotune_config*, rk_npu_mm_strat
  * A coarse layout/M/N/K pass seeds full-repeat task/IO refinement;
  * only refined candidates rank. K partitions and reduction stay in this library.
  * BF16 retains the normal/native, host M/N search and staged conversion.
- * GELU searches compatible F16 input layouts and bounded M/N tiles.
+ * GELU measures each supported input layout and M/N tile with full loops and repeats.
  * Uses deterministic, dtype-rounded calibration and validates every output.
  * Measures the same tuned_run below, including conversion, padding, packing,
  * cache sync, submit/wait, collection and optional FP32 bias. Packed B creation

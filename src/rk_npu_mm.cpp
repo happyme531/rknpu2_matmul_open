@@ -1,9 +1,11 @@
-#include "rk_npu_mm.h"
+#include "rk_npu_mm_linear.h"
+#include "rk_npu_float_reduce.h"
+#include "rk_npu_cpu_kernels.h"
+#include <type_traits>
 #include "rk_npu_matmul_f16.h"
 #include "rk_npu_internal.h"
 #include "rk_npu_half_bits.h"
 #include "rk_npu_bfloat_bits.h"
-#include "rk_npu_float_backend.h"
 #include "rk_npu_float_layout.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -22,6 +24,8 @@ struct rk_npu_mm_plan {
     rk_npu_mm_info info{};
     rk_npu_matmul_f16_config cfg{}; // one batch/split item
     rk_npu_matmul_sizes one{};
+    detail::Epilogue epilogue = detail::Epilogue::None;
+    detail::LinearIO io = detail::LinearIO::Storage;
     int items = 0;
     int task_m_tile = 0;
     int k_tile = 0;
@@ -32,11 +36,16 @@ struct rk_npu_mm_workspace {
     rk_npu_iommu_domain* domain = nullptr;
     rk_npu_mm_workspace_mode mode{};
     detail::FloatBatchPlan* execution = nullptr;
-    rk_npu_mem a{}, b{}, c{};
+    rk_npu_mem a{}, b{}, c{}, bias{};
+    std::vector<uint16_t> host_a, host_c;
+    std::unique_ptr<detail::FloatReduce> reduce;
+    std::unique_ptr<rk_npu_mm_plan> collect_plan;
     std::atomic_flag busy = ATOMIC_FLAG_INIT;
     ~rk_npu_mm_workspace() {
+        reduce.reset();
         detail::float_batch_free(execution);
         if (domain) {
+            rk_npu_mem_free(domain->ctx, &bias);
             rk_npu_mem_free(domain->ctx, &a);
             rk_npu_mem_free(domain->ctx, &b);
             rk_npu_mem_free(domain->ctx, &c);
@@ -168,9 +177,17 @@ int build_plan(const rk_npu_mm_desc& src, const rk_npu_mm_options& opt,
     p.cfg.core_mask = mask;
     p.cfg.timeout_ms = o.timeout_ms;
     const auto precision = precision_for(d.a_type);
-    int rc = detail::float_batch_query(1, &p.cfg, precision, &p.one, p.task_m_tile);
+    if (p.epilogue == detail::Epilogue::BiasGeluTanh) {
+        if (p.items != 1 || p.k_tile || p.task_m_tile || !native16 || d.a_type != RK_NPU_MM_F16)
+            return RK_NPU_MM_ERR_UNSUPPORTED;
+        constexpr uint64_t macs_per_ms = 5000000;
+        const uint64_t macs = uint64_t(d.M) * align_n * align_up(d.K, 32);
+        p.cfg.timeout_ms = std::max({500u, o.timeout_ms, uint32_t((macs + macs_per_ms - 1) / macs_per_ms)});
+    }
+    int rc = detail::float_batch_query(1, &p.cfg, precision, &p.one, p.task_m_tile, p.epilogue);
     if (rc) return rc;
-    rc = detail::float_batch_query(p.items, &p.cfg, precision, &p.info.device, p.task_m_tile);
+    p.info.device = p.one;
+    if (p.items > 1) rc = detail::float_batch_query(p.items, &p.cfg, precision, &p.info.device, p.task_m_tile, p.epilogue);
     if (rc) return rc;
     const auto& z = p.info.device;
     for (auto bytes : {z.input_bytes, z.weight_bytes, z.output_bytes,
@@ -197,8 +214,11 @@ int pack_typed(const rk_npu_mm_plan* p, const void* host, uint64_t bytes,
     // Preserve the existing vectorized batch packers for compact unsplit IO.
     if constexpr (sizeof(T) == 2) { if (i.split_count == 1) {
         if (weight && !d.trans_b && d.ldb == (uint64_t)d.N &&
-            (d.batch_count == 1 || d.batch_stride_b == (uint64_t)d.K * d.N))
-            return rk_npu_matmul_f16_batch_pack_b(d.batch_count, &p->cfg, src, packed);
+            (d.batch_count == 1 || d.batch_stride_b == (uint64_t)d.K * d.N)) {
+            rknpu2_matmul_open::cpu::f16_pack_b_native_n16_k32_batch(d.batch_count, d.K, d.N,
+                align_up(d.K, 32), align_up(d.N, 32), src, dst);
+            return RK_NPU_OK;
+        }
         if (!weight && !d.trans_a && d.lda == (uint64_t)d.K &&
             (d.batch_count == 1 || d.batch_stride_a == (uint64_t)d.M * d.K))
             return rk_npu_matmul_f16_batch_pack_a(d.batch_count, &p->cfg, src, packed);
@@ -366,16 +386,7 @@ extern "C" void rk_npu_mm_options_init(rk_npu_mm_options* o) {
 }
 extern "C" int rk_npu_mm_plan_create(const rk_npu_mm_desc* d, const rk_npu_mm_options* o,
                                       rk_npu_mm_plan** out) {
-    if (!out) return RK_NPU_ERR_PARAM;
-    *out = nullptr;
-    if (!d) return RK_NPU_ERR_PARAM;
-    rk_npu_mm_options defaults{};
-    rk_npu_mm_options_init(&defaults);
-    std::unique_ptr<rk_npu_mm_plan> p(new (std::nothrow) rk_npu_mm_plan);
-    if (!p) return RK_NPU_ERR_NOMEM;
-    int rc = build_plan(*d, o ? *o : defaults, *p);
-    if (!rc) *out = p.release();
-    return rc;
+    return rk_npu_mm_plan_create_partitioned(d, o, 0, 0, out);
 }
 extern "C" int rk_npu_mm_plan_create_tiled(const rk_npu_mm_desc* d, const rk_npu_mm_options* o,
     int task_m_tile, rk_npu_mm_plan** out) {
@@ -388,13 +399,8 @@ extern "C" int rk_npu_mm_plan_create_partitioned(const rk_npu_mm_desc* d, const 
     if (!d || task_m_tile < 0 || k_tile < 0) return RK_NPU_ERR_PARAM;
     rk_npu_mm_options defaults;
     rk_npu_mm_options_init(&defaults);
-    std::unique_ptr<rk_npu_mm_plan> p(new (std::nothrow) rk_npu_mm_plan);
-    if (!p) return RK_NPU_ERR_NOMEM;
-    p->task_m_tile = task_m_tile;
-    p->k_tile = k_tile;
-    int rc = build_plan(*d, o ? *o : defaults, *p);
-    if (!rc) *out = p.release();
-    return rc;
+    return detail::make_mm_plan(*d, o ? *o : defaults, task_m_tile, k_tile,
+                                detail::Epilogue::None, detail::LinearIO::Storage, out);
 }
 extern "C" int rk_npu_mm_plan_get_info(const rk_npu_mm_plan* p, rk_npu_mm_info* out) {
     if (!p || !out) return RK_NPU_ERR_PARAM;
@@ -473,7 +479,14 @@ extern "C" int rk_npu_mm_workspace_create(rk_npu_iommu_domain* domain,
         }
         if (rc) return rc;
         const auto precision = precision_for(p->info.desc.a_type);
-        rc = detail::float_batch_prepare(domain, p->items, &p->cfg, precision, &w->execution, p->task_m_tile);
+        const bool gelu = p->epilogue == detail::Epilogue::BiasGeluTanh;
+        if (gelu) {
+            rc = rk_npu_mem_alloc(domain, align_up(p->cfg.N, 32) * sizeof(float), RK_NPU_MEM_DATA_DEFAULT, &w->bias);
+            if (rc) return rc;
+            std::memset(w->bias.vaddr, 0, w->bias.size);
+        }
+        rc = detail::float_batch_prepare(domain, p->items, &p->cfg, precision, &w->execution,
+                                         p->task_m_tile, gelu ? &w->bias : nullptr);
         if (rc) return rc;
         *out = w.release(); return RK_NPU_OK;
     } catch (const std::bad_alloc&) { return RK_NPU_ERR_NOMEM; }
@@ -601,13 +614,206 @@ extern "C" int rk_npu_mm_run_device_packed_b(rk_npu_mm_workspace* w,rk_npu_mem* 
     return rc?rc:submit(*w,a,const_cast<rk_npu_mem*>(&b->mem),c);
 }
 
-int detail::float_packed_b_view(const rk_npu_mm_packed_b* b, rk_npu_iommu_domain* domain,
-    int n, int k, const rk_npu_mem** out) {
-    if (!b || !domain || !out || b->domain->ctx != domain->ctx) return RK_NPU_ERR_PARAM;
-    if (b->domain->id != domain->id) return RK_NPU_ERR_DOMAIN;
-    const auto& i = b->plan.info;
-    if (i.desc.b_type != RK_NPU_MM_F16 || i.desc.N != n || i.desc.K != k ||
-        i.desc.batch_count != 1 || i.split_count != 1) return RK_NPU_ERR_PARAM;
-    *out = &b->mem;
+namespace {
+using detail::kGeluPanel;
+void narrow(const float* src, uint16_t* dst, size_t count, rk_npu_mm_dtype type) {
+    size_t j = 0;
+#if defined(__aarch64__)
+    if (type == RK_NPU_MM_F16) {
+        for (; j + 8 <= count; j += 8) {
+            const auto lo = vcvt_f16_f32(vld1q_f32(src + j));
+            const auto hi = vcvt_f16_f32(vld1q_f32(src + j + 4));
+            vst1q_u16(dst + j, vreinterpretq_u16_f16(vcombine_f16(lo, hi)));
+        }
+    }
+#endif
+    const auto encode = type == RK_NPU_MM_BF16 ? bits::float_to_bfloat : bits::float_to_half;
+    for (; j < count; ++j) dst[j] = encode(src[j]);
+}
+void collect(const uint16_t* src, float* dst, size_t count, int n,
+             const float* bias, rk_npu_mm_dtype type) {
+    const auto decode = type == RK_NPU_MM_BF16 ? bits::bfloat_to_float : bits::half_to_float;
+    for (size_t row = 0; row < count; row += n) {
+        int j = 0;
+#if defined(__aarch64__)
+        for (; j + 8 <= n; j += 8) {
+            const auto raw = vld1q_u16(src + row + j);
+            float32x4_t lo, hi;
+            if (type == RK_NPU_MM_F16) {
+                const auto h = vreinterpretq_f16_u16(raw);
+                lo = vcvt_f32_f16(vget_low_f16(h));
+                hi = vcvt_f32_f16(vget_high_f16(h));
+            } else {
+                lo = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(raw), 16));
+                hi = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(raw), 16));
+            }
+            if (bias) { lo = vaddq_f32(lo, vld1q_f32(bias + j)); hi = vaddq_f32(hi, vld1q_f32(bias + j + 4)); }
+            vst1q_f32(dst + row + j, lo); vst1q_f32(dst + row + j + 4, hi);
+        }
+#endif
+        for (; j < n; ++j) dst[row + j] = decode(src[row + j]) + (bias ? bias[j] : 0.f);
+    }
+}
+void storage_bias(const uint16_t* src,uint16_t* dst,size_t count,int n,
+                  const float* bias,rk_npu_mm_dtype type) {
+    const auto encode = type == RK_NPU_MM_BF16 ? bits::float_to_bfloat : bits::float_to_half;
+    const auto decode = type == RK_NPU_MM_BF16 ? bits::bfloat_to_float : bits::half_to_float;
+    for(size_t row=0;row<count;row+=n) {
+        int j=0;
+#if defined(__aarch64__)
+        if(type==RK_NPU_MM_F16)for(;j+8<=n;j+=8) {
+            const auto h=vreinterpretq_f16_u16(vld1q_u16(src+row+j));
+            const auto lo=vaddq_f32(vcvt_f32_f16(vget_low_f16(h)),vld1q_f32(bias+j));
+            const auto hi=vaddq_f32(vcvt_f32_f16(vget_high_f16(h)),vld1q_f32(bias+j+4));
+            vst1q_u16(dst+row+j,vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(lo),vcvt_f16_f32(hi))));
+        }
+#endif
+        for(;j<n;++j)dst[row+j]=encode(decode(src[row+j]) + bias[j]);
+    }
+}
+template<class T>
+void collect_gelu(const rk_npu_mem& buffer, int rows, int n, T* output) {
+    const auto* carrier = static_cast<const float*>(buffer.vaddr);
+    const int aligned_n = align_up(n, 32);
+    constexpr float kGeluCarrierScale = 1.f / 8192.f;
+    constexpr int atom = 4;
+    constexpr int block = 2 * atom;
+#pragma omp parallel for schedule(static) if (uint64_t(rows) * n >= (1u << 16))
+    for (int first = 0; first < rows; first += kGeluPanel) {
+        const int end = std::min(first + kGeluPanel, rows);
+        int col = 0;
+#if defined(__aarch64__)
+        for (; col + block <= n; col += block) {
+            for (int r = first; r < end; ++r) {
+                const auto* src = carrier + detail::float_native_offset(rows, aligned_n, r, col, kGeluPanel, atom);
+                auto* dst = output + size_t(r) * n + col;
+                const auto lo = vmulq_n_f32(vld1q_f32(src), kGeluCarrierScale);
+                const auto hi = vmulq_n_f32(vld1q_f32(src + kGeluPanel * atom), kGeluCarrierScale);
+                if constexpr (std::is_same_v<T, float>) {
+                    vst1q_f32(dst, lo);
+                    vst1q_f32(dst + atom, hi);
+                } else {
+                    vst1q_u16(dst, vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(lo), vcvt_f16_f32(hi))));
+                }
+            }
+        }
+#endif
+        for (; col < n; ++col) {
+            for (int r = first; r < end; ++r) {
+                const float v = carrier[detail::float_native_offset(rows, aligned_n, r, col, kGeluPanel, atom)] *
+                    kGeluCarrierScale;
+                if constexpr (std::is_same_v<T, float>) output[size_t(r) * n + col] = v;
+                else output[size_t(r) * n + col] = bits::float_to_half(v);
+            }
+        }
+    }
+}
+} // namespace
+
+int detail::make_mm_plan(const rk_npu_mm_desc& d, const rk_npu_mm_options& options, int task_m_tile, int k_tile,
+                        Epilogue epilogue, LinearIO io, rk_npu_mm_plan** out) {
+    *out = nullptr;
+    std::unique_ptr<rk_npu_mm_plan> p(new (std::nothrow) rk_npu_mm_plan);
+    if (!p) return RK_NPU_ERR_NOMEM;
+    p->epilogue = epilogue;
+    p->io = io;
+    p->task_m_tile = task_m_tile;
+    p->k_tile = k_tile;
+    const int rc = build_plan(d, options, *p);
+    if (!rc) *out = p.release();
+    return rc;
+}
+
+int detail::linear_workspace(rk_npu_iommu_domain* domain, const rk_npu_mm_plan* p,
+                             rk_npu_mm_workspace** out) {
+    rk_npu_mm_workspace* raw = nullptr;
+    int rc = rk_npu_mm_workspace_create(domain, p, RK_NPU_MM_HOST_PACKED_B, &raw);
+    if (rc) return rc;
+    std::unique_ptr<rk_npu_mm_workspace> w(raw);
+    if (p->k_tile) {
+        const auto& i = p->info;
+        w->reduce = std::make_unique<FloatReduce>();
+        rc = w->reduce->prepare(domain, w->c, i.split_count, i.device.output_bytes / i.split_count,
+                                i.options.allowed_npu_core_mask, i.options.timeout_ms);
+        if (rc) return rc;
+        auto d = i.desc;
+        d.K = i.part_k;
+        d.lda = d.K;
+        d.batch_stride_a = uint64_t(d.M) * d.K;
+        d.batch_stride_b = uint64_t(d.K) * d.N;
+        rk_npu_mm_plan* collect = nullptr;
+        rc = rk_npu_mm_plan_create(&d, &i.options, &collect);
+        if (rc) return rc;
+        w->collect_plan.reset(collect);
+    }
+    if (p->io != LinearIO::FusedF32) {
+        if (p->epilogue == Epilogue::None || p->io == LinearIO::StagedF32)
+            w->host_a.resize(size_t(p->info.desc.M) * p->info.desc.K);
+        if (p->epilogue == Epilogue::None) {
+            w->host_c.resize(size_t(p->info.desc.M) * p->info.desc.N);
+        }
+    }
+    *out = w.release();
+    return RK_NPU_OK;
+}
+
+int detail::linear_bind(rk_npu_mm_workspace& w, const rk_npu_mm_packed_b& weight, const float* bias) {
+    int rc = packed_compatible(w, weight);
+    if (rc || !w.bias.vaddr) return rc;
+    if (!bias || reinterpret_cast<uintptr_t>(bias) % alignof(float)) return RK_NPU_ERR_PARAM;
+    std::memcpy(w.bias.vaddr, bias, w.plan.cfg.N * sizeof(float));
+    return rk_npu_mem_sync(w.domain->ctx, &w.bias, RK_NPU_SYNC_TO_DEVICE);
+}
+
+int detail::linear_tile(rk_npu_mm_workspace& w, const void* input, const rk_npu_mm_packed_b& weight,
+                        const float* bias, void* output, int rows) {
+    const auto& p = w.plan;
+    const auto& d = p.info.desc;
+    if (p.io == LinearIO::FusedF32) return rk_npu_mm_run_packed_b_f32(&w, static_cast<const float*>(input),
+        &weight, bias, static_cast<float*>(output), rows);
+    const bool f32 = p.io == LinearIO::StagedF32;
+    const size_t count = size_t(rows) * d.K;
+    const uint16_t* a = static_cast<const uint16_t*>(input);
+    if (f32) {
+        narrow(static_cast<const float*>(input), w.host_a.data(), count, d.a_type);
+        a = w.host_a.data();
+    }
+    if (p.epilogue == detail::Epilogue::BiasGeluTanh) {
+        const int ak = align_up(d.K, 32);
+        const bool panel = p.info.options.a_layout == RK_NPU_MM_LAYOUT_PANEL8;
+        auto* dst = static_cast<uint16_t*>(w.a.vaddr);
+        if (rows < d.M) {
+            const int start = panel ? rows / kGeluPanel * kGeluPanel : rows;
+            std::fill(dst + size_t(start) * ak, dst + size_t(d.M) * ak, 0);
+        }
+        if (panel) cpu::f16_pack_a_native_k8_m8(rows, d.K, ak, a, dst, kGeluPanel);
+        else cpu::f16_pack_a_normal(rows, d.K, ak, a, dst);
+    } else {
+        if (rows < d.M) {
+            if (!f32) std::copy_n(a, count, w.host_a.data());
+            std::fill(w.host_a.begin() + count, w.host_a.end(), 0);
+            a = w.host_a.data();
+        }
+        const int rc = rk_npu_mm_pack_a(&p, a, w.host_a.size() * 2, &w.a);
+        if (rc) return rc;
+    }
+    int rc = rk_npu_mem_sync(w.domain->ctx, &w.a, RK_NPU_SYNC_TO_DEVICE);
+    if (!rc) rc = submit(w, &w.a, const_cast<rk_npu_mem*>(&weight.mem), &w.c);
+    if (!rc && w.reduce) rc = w.reduce->run();
+    auto& result = w.reduce ? w.reduce->output() : w.c;
+    if (!rc) rc = rk_npu_mem_sync(w.domain->ctx, &result, RK_NPU_SYNC_FROM_DEVICE);
+    if (rc) return rc;
+    if (p.epilogue == detail::Epilogue::BiasGeluTanh) {
+        if (f32) collect_gelu(result, rows, d.N, static_cast<float*>(output));
+        else collect_gelu(result, rows, d.N, static_cast<uint16_t*>(output));
+    } else {
+        rc = rk_npu_mm_unpack_c(w.collect_plan ? w.collect_plan.get() : &p, &result,
+                                w.host_c.data(), w.host_c.size() * 2);
+        if (rc) return rc;
+        const size_t outputs = size_t(rows) * d.N;
+        if (f32) collect(w.host_c.data(), static_cast<float*>(output), outputs, d.N, bias, d.a_type);
+        else if (bias) storage_bias(w.host_c.data(), static_cast<uint16_t*>(output), outputs, d.N, bias, d.a_type);
+        else std::memcpy(output, w.host_c.data(), outputs * 2);
+    }
     return RK_NPU_OK;
 }

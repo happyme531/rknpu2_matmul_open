@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -164,6 +165,21 @@ void tune_cache(Device& d) {
     CHECK(!rk_npu_mm_autotune_cache_load(d.ctx, &c, path, &loaded, nullptr));
     CHECK(loaded.activation == tuned.activation && loaded.m_tile == tuned.m_tile &&
           loaded.options.n_tile == tuned.options.n_tile && loaded.options.a_layout == tuned.options.a_layout);
+    // A valid key cannot authenticate a strategy for a different activation.
+    const auto file = std::filesystem::directory_iterator(path)->path();
+    {
+        std::fstream profile(file, std::ios::in | std::ios::out);
+        std::string header;
+        CHECK(std::getline(profile, header) && header.rfind("RKMM2 ", 0) == 0);
+        int field;
+        for (int i = 0; i < 5; ++i) CHECK(profile >> field); // M, N, K, dtype, host IO
+        profile >> std::ws;
+        const auto activation = profile.tellg();
+        CHECK(profile >> field && field == RK_NPU_MM_ACT_GELU_TANH);
+        profile.seekp(activation);
+        CHECK(profile << int(RK_NPU_MM_ACT_NONE));
+    }
+    CHECK(rk_npu_mm_autotune_cache_load(d.ctx, &c, path, &loaded, nullptr) == RK_NPU_ERR_CACHE_MISS);
     c.activation = RK_NPU_MM_ACT_NONE;
     CHECK(rk_npu_mm_autotune_cache_load(d.ctx, &c, path, &loaded, nullptr) == RK_NPU_ERR_CACHE_MISS);
     std::puts("GELU autotune/cache PASS");

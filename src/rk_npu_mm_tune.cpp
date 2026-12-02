@@ -4,10 +4,7 @@
 #include "rk_npu_internal.h"
 #include "rk_npu_half_bits.h"
 #include "rk_npu_bfloat_bits.h"
-#include "rk_npu_float_reduce.h"
-#include "rk_npu_float_backend.h"
-#include "rk_npu_float_layout.h"
-#include "rk_npu_cpu_kernels.h"
+#include "rk_npu_mm_linear.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -22,12 +19,8 @@
 #include <omp.h>
 #include <ostream>
 #include <pthread.h>
-#include <type_traits>
 #include <unistd.h>
 #include <vector>
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 
 namespace tune = rknpu2_matmul_open::tune;
 namespace bits = rknpu2_matmul_open::bits;
@@ -35,14 +28,14 @@ namespace detail = rknpu2_matmul_open::detail;
 namespace {
 // Bump when legal strategy geometry, layouts, execution or validation change.
 uint32_t revision_for(rk_npu_mm_dtype type, rk_npu_mm_activation activation) {
-    return type == RK_NPU_MM_F16 && activation == RK_NPU_MM_ACT_NONE ? 7 : 1;
+    if (activation == RK_NPU_MM_ACT_GELU_TANH) return 2;
+    return type == RK_NPU_MM_F16 ? 7 : 1;
 }
-constexpr int kGeluPanel = 8;
+using detail::kGeluPanel;
 constexpr uint64_t kGeluOutputBudget = 16u << 20;
-constexpr float kGeluCarrierScale = 1.f / 8192.f;
-constexpr int kMaxFullK = 5120;
+using detail::kMaxFullK;
 constexpr int kWideKTile = 4096;
-constexpr int kMaxTaskN = 8192;
+using detail::kMaxTaskN;
 bool requires_k_partition(rk_npu_mm_dtype dtype, int k) {
     return dtype == RK_NPU_MM_F16 && k > kMaxFullK;
 }
@@ -108,57 +101,6 @@ uint16_t encode(float x, rk_npu_mm_dtype type) {
 float decode(uint16_t x, rk_npu_mm_dtype type) {
     return type == RK_NPU_MM_BF16 ? bits::bfloat_to_float(x) : bits::half_to_float(x);
 }
-void narrow(const float* src, uint16_t* dst, size_t count, rk_npu_mm_dtype type) {
-    size_t j = 0;
-#if defined(__aarch64__)
-    if (type == RK_NPU_MM_F16) {
-        for (; j + 8 <= count; j += 8) {
-            const auto lo = vcvt_f16_f32(vld1q_f32(src + j));
-            const auto hi = vcvt_f16_f32(vld1q_f32(src + j + 4));
-            vst1q_u16(dst + j, vreinterpretq_u16_f16(vcombine_f16(lo, hi)));
-        }
-    }
-#endif
-    for (; j < count; ++j) dst[j] = encode(src[j], type);
-}
-void collect(const uint16_t* src, float* dst, size_t count, int n,
-             const float* bias, rk_npu_mm_dtype type) {
-    for (size_t row = 0; row < count; row += n) {
-        int j = 0;
-#if defined(__aarch64__)
-        for (; j + 8 <= n; j += 8) {
-            const auto raw = vld1q_u16(src + row + j);
-            float32x4_t lo, hi;
-            if (type == RK_NPU_MM_F16) {
-                const auto h = vreinterpretq_f16_u16(raw);
-                lo = vcvt_f32_f16(vget_low_f16(h));
-                hi = vcvt_f32_f16(vget_high_f16(h));
-            } else {
-                lo = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(raw), 16));
-                hi = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(raw), 16));
-            }
-            if (bias) { lo = vaddq_f32(lo, vld1q_f32(bias + j)); hi = vaddq_f32(hi, vld1q_f32(bias + j + 4)); }
-            vst1q_f32(dst + row + j, lo); vst1q_f32(dst + row + j + 4, hi);
-        }
-#endif
-        for (; j < n; ++j) dst[row + j] = decode(src[row + j], type) + (bias ? bias[j] : 0.f);
-    }
-}
-void storage_bias(const uint16_t* src,uint16_t* dst,size_t count,int n,
-                  const float* bias,rk_npu_mm_dtype type) {
-    for(size_t row=0;row<count;row+=n) {
-        int j=0;
-#if defined(__aarch64__)
-        if(type==RK_NPU_MM_F16)for(;j+8<=n;j+=8) {
-            const auto h=vreinterpretq_f16_u16(vld1q_u16(src+row+j));
-            const auto lo=vaddq_f32(vcvt_f32_f16(vget_low_f16(h)),vld1q_f32(bias+j));
-            const auto hi=vaddq_f32(vcvt_f32_f16(vget_high_f16(h)),vld1q_f32(bias+j+4));
-            vst1q_u16(dst+row+j,vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(lo),vcvt_f16_f32(hi))));
-        }
-#endif
-        for(;j<n;++j)dst[row+j]=encode(decode(src[row+j],type)+bias[j],type);
-    }
-}
 int normalize(const rk_npu_mm_autotune_config* src, rk_npu_mm_autotune_config& c) {
     if (!src) return RK_NPU_ERR_PARAM;
     c = *src;
@@ -188,21 +130,6 @@ int normalize(const rk_npu_mm_autotune_config* src, rk_npu_mm_autotune_config& c
     if (__builtin_popcountll(c.allowed_cpu_core_mask) > 4) return RK_NPU_ERR_PARAM;
     return RK_NPU_OK;
 }
-rk_npu_matmul_f16_config gelu_config(const rk_npu_mm_strategy& s) {
-    rk_npu_matmul_f16_config cfg;
-    rk_npu_matmul_f16_config_init(&cfg, s.m_tile, s.N, s.K, RK_NPU_FUSE_NONE);
-    cfg.a_layout = static_cast<rk_npu_f16_a_layout>(s.options.a_layout);
-    cfg.d_layout = RK_NPU_F16_D_LAYOUT_PANEL8;
-    cfg.n_tile = s.options.n_tile;
-    cfg.core_mask = s.options.allowed_npu_core_mask;
-    // Budget one physical tile. Keep a 500 ms floor for dispatch and clock variance.
-    constexpr uint64_t macs_per_ms = 5000000;
-    const uint64_t macs = uint64_t(s.m_tile) * align_up(s.N, 32) * align_up(s.K, 32);
-    cfg.timeout_ms = std::max({500u, s.options.timeout_ms, uint32_t((macs + macs_per_ms - 1) / macs_per_ms)});
-    return cfg;
-}
-
-// Validate the strategy and build an MM plan for the plain executor.
 int make_plan(const rk_npu_mm_strategy& s, Plan& p) {
     if (s.tuning_revision != revision_for(s.dtype, s.activation) || s.M < 1 || s.M > 65504 ||
         s.N < 1 || s.N > 65504 || s.K < 1 || s.K > 65504 || s.m_tile < 1 || s.m_tile > 65504 ||
@@ -219,18 +146,22 @@ int make_plan(const rk_npu_mm_strategy& s, Plan& p) {
         if (s.dtype != RK_NPU_MM_F16 || !s.with_bias || s.k_tile || s.fused_io ||
             s.task_m_tile || s.options.c_layout != RK_NPU_MM_LAYOUT_PANEL8)
             return RK_NPU_ERR_PARAM;
-        rk_npu_matmul_sizes sizes{};
-        const int rc = detail::float_gelu_query(gelu_config(s), &sizes);
-        if (rc) return rc;
-        return sizes.output_bytes <= kGeluOutputBudget ? RK_NPU_OK : RK_NPU_MM_ERR_UNSUPPORTED;
-    }
-    if (s.activation != RK_NPU_MM_ACT_NONE) return RK_NPU_ERR_PARAM;
-    rk_npu_mm_desc d;
-    rk_npu_mm_desc_init(&d, s.m_tile, s.N, s.K, 1);
-    d.a_type = d.b_type = d.c_type = s.dtype;
+    } else if (s.activation != RK_NPU_MM_ACT_NONE) return RK_NPU_ERR_PARAM;
     rk_npu_mm_plan* raw = nullptr;
-    const int rc = rk_npu_mm_plan_create_partitioned(&d, &s.options, s.task_m_tile, s.k_tile, &raw);
+    rk_npu_mm_desc desc;
+    rk_npu_mm_desc_init(&desc, s.m_tile, s.N, s.K, 1);
+    desc.a_type = desc.b_type = desc.c_type = s.dtype;
+    const auto epilogue = s.activation == RK_NPU_MM_ACT_GELU_TANH
+        ? detail::Epilogue::BiasGeluTanh : detail::Epilogue::None;
+    const auto io = s.fused_io ? detail::LinearIO::FusedF32 :
+        s.host_type == RK_NPU_MM_HOST_F32 ? detail::LinearIO::StagedF32 : detail::LinearIO::Storage;
+    const int rc = detail::make_mm_plan(desc, s.options, s.task_m_tile, s.k_tile, epilogue, io, &raw);
     p.reset(raw);
+    if (!rc && s.activation == RK_NPU_MM_ACT_GELU_TANH) {
+        rk_npu_mm_info info{};
+        rk_npu_mm_plan_get_info(raw, &info);
+        if (info.device.output_bytes > kGeluOutputBudget) return RK_NPU_MM_ERR_UNSUPPORTED;
+    }
     return rc;
 }
 rk_npu_mm_strategy baseline(const rk_npu_mm_autotune_config& c) {
@@ -388,9 +319,9 @@ std::vector<rk_npu_mm_strategy> candidates(const rk_npu_mm_autotune_config& c,
     return result;
 }
 
-void shortlist_partitions(std::vector<rk_npu_mm_strategy>& search,
+size_t shortlist_partitions(std::vector<rk_npu_mm_strategy>& search,
                           const PartitionCosts& costs, bool verbose) {
-    if (costs.size() <= 2) return;
+    if (costs.size() <= 2) return search.size();
     std::vector<std::pair<int, double>> ranked(costs.begin(), costs.end());
     std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
         return a.second == b.second ? a.first > b.first : a.second < b.second;
@@ -398,9 +329,10 @@ void shortlist_partitions(std::vector<rk_npu_mm_strategy>& search,
     const int first = ranked[0].first, second = ranked[1].first;
     if (verbose) std::fprintf(stderr, "MM split-K shortlist: %d, %d plus baseline and full K\n", first, second);
     // Keep the baseline even when it needs a K partition.
-    search.erase(std::remove_if(search.begin() + 1, search.end(), [&](const auto& s) {
-        return s.k_tile && s.k_tile != first && s.k_tile != second;
-    }), search.end());
+    auto end = std::stable_partition(search.begin() + 1, search.end(), [&](const auto& s) {
+        return !s.k_tile || s.k_tile == first || s.k_tile == second;
+    });
+    return size_t(end - search.begin());
 }
 
 struct CpuScope {
@@ -430,11 +362,12 @@ struct CpuScope {
 std::vector<uint64_t> key(rk_npu_ctx* ctx, const rk_npu_mm_autotune_config& c) {
     std::vector<uint64_t> result{revision_for(c.dtype, c.activation), ctx->driver_version, uint64_t(c.M), uint64_t(c.N), uint64_t(c.K),
         uint64_t(c.dtype), uint64_t(c.host_type), uint64_t(c.with_bias),
-        c.allowed_npu_core_mask, c.allowed_cpu_core_mask, uint64_t(c.activation),
+        c.allowed_npu_core_mask, c.allowed_cpu_core_mask, 0, // fixed split policy
         uint64_t(c.warmup), uint64_t(c.loops), uint64_t(c.repeats), c.timeout_ms};
     if(c.dtype==RK_NPU_MM_F16) {
         result.push_back(c.allow_k_tiling);
     }
+    if (c.activation != RK_NPU_MM_ACT_NONE) result.push_back(uint64_t(c.activation));
     return result;
 }
 std::string path_for(const std::vector<uint64_t>& k, const char* directory) {
@@ -454,7 +387,7 @@ int save_partition(rk_npu_ctx* ctx,const rk_npu_mm_autotune_config& c,const char
 }
 void write_strategy(std::ostream& out, const rk_npu_mm_strategy& s) {
     out << s.M << ' ' << s.N << ' ' << s.K << ' ' << int(s.dtype) << ' ' << int(s.host_type)
-        << ' ' << s.with_bias << ' ' << s.m_tile;
+        << ' ' << int(s.activation) << ' ' << s.with_bias << ' ' << s.m_tile;
     if (s.dtype == RK_NPU_MM_F16) out << ' ' << s.task_m_tile << ' ' << s.fused_io << ' ' << s.k_tile;
     out << ' ' << int(s.options.a_layout)
         << ' ' << int(s.options.c_layout) << ' ' << s.options.n_tile << ' ' << s.options.split_k
@@ -463,11 +396,15 @@ void write_strategy(std::ostream& out, const rk_npu_mm_strategy& s) {
         << ' ' << s.total_us << ' ' << s.jitter_pct << ' ' << s.robust_us
         << ' ' << s.workspace_us << ' ' << s.weight_us << ' ' << s.max_abs_error << '\n';
 }
-bool read_strategy(std::istream& in, const rk_npu_mm_autotune_config& c, rk_npu_mm_strategy& s) {
+bool read_strategy(std::istream& in, const rk_npu_mm_autotune_config& c, rk_npu_mm_strategy& s, bool legacy) {
     s={};
     int dtype, host, a, d;
     rk_npu_mm_options_init(&s.options);
-    if (!(in >> s.M >> s.N >> s.K >> dtype >> host >> s.with_bias >> s.m_tile)) return false;
+    if (!(in >> s.M >> s.N >> s.K >> dtype >> host)) return false;
+    int activation = RK_NPU_MM_ACT_NONE;
+    if (!legacy && !(in >> activation)) return false;
+    if (activation != int(c.activation) || !(in >> s.with_bias >> s.m_tile)) return false;
+    s.activation = static_cast<rk_npu_mm_activation>(activation);
     if (c.dtype == RK_NPU_MM_F16) {
         if(!(in>>s.task_m_tile>>s.fused_io>>s.k_tile))return false;
     }
@@ -478,7 +415,6 @@ bool read_strategy(std::istream& in, const rk_npu_mm_autotune_config& c, rk_npu_
         >> s.max_abs_error)) return false;
     s.dtype = static_cast<rk_npu_mm_dtype>(dtype);
     s.host_type = static_cast<rk_npu_mm_host_type>(host);
-    s.activation = c.activation;
     s.options.a_layout = static_cast<rk_npu_mm_layout>(a);
     s.options.c_layout = static_cast<rk_npu_mm_layout>(d);
     if(s.tuning_revision!=revision_for(c.dtype, c.activation))return false;
@@ -506,117 +442,20 @@ int load_profile(rk_npu_ctx* ctx,const rk_npu_mm_autotune_config& c,const char* 
     rk_npu_mm_strategy& fastest,rk_npu_mm_strategy& stable) {
     const auto identity=key(ctx,c);
     return tune::load_cache(path_for(identity,directory),[&](std::istream& in) {
-        std::string magic;if(!(in>>magic) || magic!="RKMM1")return false;
+        std::string magic;
+        if (!(in >> magic)) return false;
+        const bool legacy = magic == "RKMM1" && c.activation == RK_NPU_MM_ACT_NONE;
+        if (!legacy && magic != "RKMM2") return false;
         for(auto expected:identity) {uint64_t value;if(!(in>>value) || value!=expected)return false;}
-        return read_strategy(in,c,fastest) && read_strategy(in,c,stable);
+        return read_strategy(in,c,fastest,legacy) && read_strategy(in,c,stable,legacy);
     });
-}
-struct GeluWork {
-    rk_npu_iommu_domain* domain;
-    rk_npu_mem input{}, output{}, bias{};
-    detail::FloatBatchPlan* plan = nullptr;
-    const int aligned_k, aligned_n;
-    const bool panel_a;
-
-    GeluWork(rk_npu_iommu_domain* d, const rk_npu_mm_strategy& s)
-        : domain(d), aligned_k(align_up(s.K, 32)), aligned_n(align_up(s.N, 32)),
-          panel_a(s.options.a_layout == RK_NPU_MM_LAYOUT_PANEL8) {
-        detail::retain_domain(domain);
-    }
-    ~GeluWork() {
-        detail::float_batch_free(plan);
-        for (auto* mem : {&bias, &output, &input}) rk_npu_mem_free(domain->ctx, mem);
-        detail::release_domain(domain);
-    }
-    int prepare(const rk_npu_mm_strategy& s) {
-        const auto cfg = gelu_config(s);
-        rk_npu_matmul_sizes sizes{};
-        int rc = detail::float_gelu_query(cfg, &sizes);
-        if (!rc) rc = rk_npu_mem_alloc(domain, sizes.input_bytes, RK_NPU_MEM_DATA_DEFAULT, &input);
-        if (!rc) rc = rk_npu_mem_alloc(domain, sizes.output_bytes, RK_NPU_MEM_DATA_DEFAULT, &output);
-        if (!rc) rc = rk_npu_mem_alloc(domain, aligned_n * sizeof(float), RK_NPU_MEM_DATA_DEFAULT, &bias);
-        if (rc) return rc;
-        std::memset(bias.vaddr, 0, bias.size);
-        return detail::float_gelu_prepare(domain, cfg, input, output, bias, &plan);
-    }
-    int bind(const rk_npu_mm_strategy& s, const rk_npu_mm_packed_b* weight, const float* values) {
-        if (reinterpret_cast<uintptr_t>(values) % alignof(float)) return RK_NPU_ERR_PARAM;
-        const rk_npu_mem* packed = nullptr;
-        int rc = detail::float_packed_b_view(weight, domain, s.N, s.K, &packed);
-        if (!rc) rc = detail::float_gelu_bind(plan, *packed);
-        if (rc) return rc;
-        std::memcpy(bias.vaddr, values, s.N * sizeof(float));
-        return rk_npu_mem_sync(domain->ctx, &bias, RK_NPU_SYNC_TO_DEVICE);
-    }
-    int run(const rk_npu_mm_strategy& s, const uint16_t* a, int rows) {
-        auto* dst = static_cast<uint16_t*>(input.vaddr);
-        const int first_to_clear = panel_a ? rows / kGeluPanel * kGeluPanel : rows;
-        if (rows < s.m_tile)
-            std::memset(dst + size_t(first_to_clear) * aligned_k, 0,
-                size_t(s.m_tile - first_to_clear) * aligned_k * sizeof(uint16_t));
-        if (panel_a)
-            rknpu2_matmul_open::cpu::f16_pack_a_native_k8_m8(rows, s.K, aligned_k, a, dst, kGeluPanel);
-        else
-            rknpu2_matmul_open::cpu::f16_pack_a_normal(rows, s.K, aligned_k, a, dst);
-        int rc = rk_npu_mem_sync(domain->ctx, &input, RK_NPU_SYNC_TO_DEVICE);
-        if (!rc) rc = detail::float_gelu_submit(plan);
-        if (!rc) rc = rk_npu_mem_sync(domain->ctx, &output, RK_NPU_SYNC_FROM_DEVICE);
-        return rc;
-    }
-};
-
-template<class T>
-void collect_gelu(const GeluWork& w, int rows, int n, T* output) {
-    const auto* carrier = static_cast<const float*>(w.output.vaddr);
-    constexpr int atom = 4;
-    constexpr int block = 2 * atom;
-#pragma omp parallel for schedule(static) if (uint64_t(rows) * n >= (1u << 16))
-    for (int first = 0; first < rows; first += kGeluPanel) {
-        const int end = std::min(first + kGeluPanel, rows);
-        int col = 0;
-#if defined(__aarch64__)
-        for (; col + block <= n; col += block) {
-            for (int r = first; r < end; ++r) {
-                const auto* src = carrier + detail::float_native_offset(rows, w.aligned_n, r, col, kGeluPanel, atom);
-                auto* dst = output + size_t(r) * n + col;
-                const auto lo = vmulq_n_f32(vld1q_f32(src), kGeluCarrierScale);
-                const auto hi = vmulq_n_f32(vld1q_f32(src + kGeluPanel * atom), kGeluCarrierScale);
-                if constexpr (std::is_same_v<T, float>) {
-                    vst1q_f32(dst, lo);
-                    vst1q_f32(dst + atom, hi);
-                } else {
-                    vst1q_u16(dst, vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(lo), vcvt_f16_f32(hi))));
-                }
-            }
-        }
-#endif
-        for (; col < n; ++col) {
-            for (int r = first; r < end; ++r) {
-                const float v = carrier[detail::float_native_offset(rows, w.aligned_n, r, col, kGeluPanel, atom)] *
-                    kGeluCarrierScale;
-                if constexpr (std::is_same_v<T, float>) output[size_t(r) * n + col] = v;
-                else output[size_t(r) * n + col] = bits::float_to_half(v);
-            }
-        }
-    }
 }
 } // namespace
 
 struct rk_npu_mm_tuned_workspace {
     rk_npu_mm_strategy strategy{};
-    Plan plan{nullptr, rk_npu_mm_plan_free};
     Work work{nullptr, rk_npu_mm_workspace_free};
-    std::vector<uint16_t> a, c;
-    Plan collect_plan{nullptr,rk_npu_mm_plan_free};
-    rk_npu_ctx* ctx=nullptr;
-    rk_npu_mem device_a{},partials{};
-    std::unique_ptr<detail::FloatReduce> reduce;
-    std::unique_ptr<GeluWork> gelu;
     std::atomic_flag busy = ATOMIC_FLAG_INIT;
-    ~rk_npu_mm_tuned_workspace() {
-        reduce.reset();
-        if(ctx) {rk_npu_mem_free(ctx,&device_a);rk_npu_mem_free(ctx,&partials);}
-    }
 };
 
 extern "C" void rk_npu_mm_autotune_config_init(rk_npu_mm_autotune_config* c, int m, int n, int k) {
@@ -646,15 +485,6 @@ extern "C" int rk_npu_mm_tuned_packed_b_create(rk_npu_iommu_domain* domain,
     if (!s) return RK_NPU_ERR_PARAM;
     Plan p(nullptr, rk_npu_mm_plan_free);
     int rc = make_plan(*s, p);
-    if (!rc && s->activation == RK_NPU_MM_ACT_GELU_TANH) {
-        // Full-K packed B is independent of the epilogue, host IO and row tile.
-        auto packing = *s;
-        packing.activation = RK_NPU_MM_ACT_NONE;
-        packing.tuning_revision = revision_for(packing.dtype, packing.activation);
-        packing.m_tile = 1;
-        packing.options.a_layout = packing.options.c_layout = RK_NPU_MM_LAYOUT_NORMAL;
-        rc = make_plan(packing, p);
-    }
     if (!rc) rc = rk_npu_mm_packed_b_create(domain, p.get(), b, bytes, out);
     return rc;
 }
@@ -666,44 +496,13 @@ extern "C" int rk_npu_mm_tuned_workspace_create(rk_npu_iommu_domain* domain,
     try {
         TunedWork w(new rk_npu_mm_tuned_workspace, rk_npu_mm_tuned_workspace_free);
         w->strategy = *s;
-        int rc = make_plan(*s, w->plan);
+        Plan plan(nullptr, rk_npu_mm_plan_free);
+        int rc = make_plan(*s, plan);
         if (rc) return rc;
-        if (s->activation == RK_NPU_MM_ACT_GELU_TANH) {
-            if (!domain || !domain->ctx) return RK_NPU_ERR_PARAM;
-            w->gelu = std::make_unique<GeluWork>(domain, *s);
-            rc = w->gelu->prepare(*s);
-            if (rc) return rc;
-            if (s->host_type == RK_NPU_MM_HOST_F32) w->a.resize(size_t(s->m_tile) * s->K);
-            *out = w.release();
-            return RK_NPU_OK;
-        }
         rk_npu_mm_workspace* raw = nullptr;
-        rc = rk_npu_mm_workspace_create(domain, w->plan.get(),
-            s->k_tile?RK_NPU_MM_DEVICE_ONLY:RK_NPU_MM_HOST_PACKED_B,&raw);
-        w->work.reset(raw);
+        rc = detail::linear_workspace(domain, plan.get(), &raw);
         if (rc) return rc;
-        if(s->k_tile) {
-            w->ctx=domain->ctx;
-            rk_npu_mm_info info{};rk_npu_mm_plan_get_info(w->plan.get(),&info);
-            rc=rk_npu_mem_alloc(domain,info.device.input_bytes,RK_NPU_MEM_DATA_DEFAULT,&w->device_a);
-            if(rc)return rc;
-            if(!rc)rc=rk_npu_mem_alloc(domain,info.device.output_bytes,RK_NPU_MEM_DATA_DEFAULT,&w->partials);
-            if(rc)return rc;
-            w->reduce=std::make_unique<detail::FloatReduce>();
-            rc=w->reduce->prepare(domain,w->partials,info.split_count,
-                info.device.output_bytes/info.split_count,s->options.allowed_npu_core_mask,s->options.timeout_ms);
-            if(rc)return rc;
-            auto desc=info.desc;desc.K=info.part_k;desc.lda=desc.K;desc.batch_stride_a=uint64_t(desc.M)*desc.K;
-            desc.ldb=desc.N;desc.batch_stride_b=uint64_t(desc.K)*desc.N;
-            auto options=s->options;options.split_k=0;
-            rk_npu_mm_plan* collect=nullptr;
-            rc=rk_npu_mm_plan_create(&desc,&options,&collect);w->collect_plan.reset(collect);
-            if(rc)return rc;
-        }
-        if (!s->fused_io) {
-            w->a.resize(size_t(s->m_tile) * s->K);
-            w->c.resize(size_t(s->m_tile) * s->N);
-        }
+        w->work.reset(raw);
         *out = w.release();
         return RK_NPU_OK;
     } catch (const std::bad_alloc&) { return RK_NPU_ERR_NOMEM; }
@@ -721,69 +520,20 @@ extern "C" int rk_npu_mm_tuned_run(rk_npu_mm_tuned_workspace* w, const void* inp
     if (ai % bytes || ci % bytes || ai > UINTPTR_MAX - na || ci > UINTPTR_MAX - nc ||
         (ai < ci + nc && ci < ai + na) || bool(bias) != bool(s.with_bias)) return RK_NPU_ERR_PARAM;
     if (ab < na || cb < nc) return RK_NPU_ERR_NOMEM;
-    if (w->gelu) {
-        const int rc = w->gelu->bind(s, weight, bias);
-        if (rc) return rc;
-    }
+    int rc = detail::linear_bind(*w->work, *weight, bias);
+    if (rc) return rc;
     for (int first = 0; first < s.M; first += s.m_tile) {
         const int rows = std::min(s.m_tile, s.M - first);
-        const size_t count = size_t(rows) * s.K;
-        if (s.fused_io) {
-            const int rc = rk_npu_mm_run_packed_b_f32(w->work.get(),
-                static_cast<const float*>(input) + size_t(first) * s.K, weight, bias,
-                static_cast<float*>(output) + size_t(first) * s.N, rows);
-            if (rc) return rc;
-            continue;
-        }
-        const uint16_t* a;
-        if (s.host_type == RK_NPU_MM_HOST_F32) {
-            narrow(static_cast<const float*>(input) + size_t(first) * s.K,
-                   w->a.data(), count, s.dtype);
-            a = w->a.data();
-        } else {
-            a = static_cast<const uint16_t*>(input) + size_t(first) * s.K;
-            if (!w->gelu && rows < s.m_tile) {
-                std::memcpy(w->a.data(), a, count * 2);
-                a = w->a.data();
-            }
-        }
-        if (w->gelu) {
-            const int rc = w->gelu->run(s, a, rows);
-            if (rc) return rc;
-            if (s.host_type == RK_NPU_MM_HOST_F32)
-                collect_gelu(*w->gelu, rows, s.N, static_cast<float*>(output) + size_t(first) * s.N);
-            else
-                collect_gelu(*w->gelu, rows, s.N, static_cast<uint16_t*>(output) + size_t(first) * s.N);
-            continue;
-        }
-        if (rows < s.m_tile) std::fill(w->a.begin() + count, w->a.end(), 0);
-        int rc=0;
-        if(s.k_tile) {
-            rc=rk_npu_mm_pack_a(w->plan.get(),a,w->a.size()*2,&w->device_a);
-            if(!rc)rc=rk_npu_mem_sync(w->ctx,&w->device_a,RK_NPU_SYNC_TO_DEVICE);
-            if(!rc)rc=rk_npu_mm_run_device_packed_b(w->work.get(),&w->device_a,weight,&w->partials);
-            if(!rc)rc=w->reduce->run();
-            if(!rc)rc=rk_npu_mem_sync(w->ctx,&w->reduce->output(),RK_NPU_SYNC_FROM_DEVICE);
-            if(!rc)rc=rk_npu_mm_unpack_c(w->collect_plan.get(),&w->reduce->output(),w->c.data(),w->c.size()*2);
-        } else rc = rk_npu_mm_run_packed_b(w->work.get(), a, w->a.size() * 2,
-            weight, w->c.data(), w->c.size() * 2);
+        rc = detail::linear_tile(*w->work,
+            static_cast<const char*>(input) + size_t(first) * s.K * bytes, *weight, bias,
+            static_cast<char*>(output) + size_t(first) * s.N * bytes, rows);
         if (rc) return rc;
-        const size_t outputs = size_t(rows) * s.N;
-        if (s.host_type == RK_NPU_MM_HOST_F32) {
-            collect(w->c.data(), static_cast<float*>(output) + size_t(first) * s.N,
-                    outputs, s.N, bias, s.dtype);
-        } else if(s.with_bias) {
-            storage_bias(w->c.data(),static_cast<uint16_t*>(output)+size_t(first)*s.N,
-                         outputs,s.N,bias,s.dtype);
-        } else {
-            std::memcpy(static_cast<uint16_t*>(output) + size_t(first) * s.N, w->c.data(), outputs * 2);
-        }
     }
     return RK_NPU_OK;
 }
 
-static int autotune_search(rk_npu_iommu_domain* domain, const rk_npu_mm_autotune_config* src,
-    rk_npu_mm_strategy* fastest, rk_npu_mm_strategy* stable, bool shortlist, bool& retry) {
+static int autotune_impl(rk_npu_iommu_domain* domain, const rk_npu_mm_autotune_config* src,
+    rk_npu_mm_strategy* fastest, rk_npu_mm_strategy* stable) {
     if (!domain || !domain->ctx || (!fastest && !stable)) return RK_NPU_ERR_PARAM;
     rk_npu_mm_autotune_config c;
     int rc = normalize(src, c);
@@ -823,42 +573,11 @@ static int autotune_search(rk_npu_iommu_domain* domain, const rk_npu_mm_autotune
         struct SharedWeight {Weight value{nullptr,rk_npu_mm_packed_b_free};double us=0;};
         std::map<std::pair<int,int>,SharedWeight> common_weights;
         PartitionCosts costs;
-        const bool score_partitions = shortlist && c.dtype == RK_NPU_MM_F16 && c.allow_k_tiling;
+        const bool score_partitions = c.dtype == RK_NPU_MM_F16 && c.allow_k_tiling;
         auto search = candidates(c, score_partitions ? &costs : nullptr);
-        const size_t all_candidates = search.size();
-        shortlist_partitions(search, costs, c.verbose != 0);
-        const size_t layout_count = search.size();
         SearchProgress progress(c);
-        progress.begin(c.dtype == RK_NPU_MM_F16 ? "coarse" : "search", layout_count);
         std::vector<rk_npu_mm_strategy> per_layout;
-        for (size_t candidate = 0; candidate < search.size() || (candidate == layout_count && c.dtype == RK_NPU_MM_F16); ++candidate) {
-            if (candidate == layout_count && c.dtype == RK_NPU_MM_F16) {
-                // Equal task counts can have different row/core balance, e.g.
-                // 160+96 versus 128+128. Keep distinct legal row caps.
-                search.push_back(baseline(c));
-                for (const auto& seed : per_layout) {
-                    if (gelu) {
-                        if (seed.m_tile != search[layout_count].m_tile ||
-                            seed.options.n_tile != search[layout_count].options.n_tile ||
-                            seed.options.a_layout != search[layout_count].options.a_layout)
-                            search.push_back(seed);
-                        continue;
-                    }
-                    for (int io : {seed.fused_io, 1 - seed.fused_io}) {
-                        if (io && (c.host_type != RK_NPU_MM_HOST_F32 || seed.k_tile)) continue;
-                        for (int cap : task_caps(seed)) {
-                            auto trial = seed; trial.task_m_tile = cap; trial.fused_io = io;
-                            Plan plan(nullptr, rk_npu_mm_plan_free);
-                            if (make_plan(trial, plan)) continue;
-                            search.push_back(trial);
-                        }
-                    }
-                }
-                progress.begin("refine", search.size() - layout_count);
-            }
-            if (candidate >= search.size()) break;
-            auto s = search[candidate];
-            const bool final = c.dtype != RK_NPU_MM_F16 || candidate >= layout_count;
+        auto measure = [&](rk_npu_mm_strategy s, bool final) -> int {
             const auto start = Clock::now();
             rk_npu_mm_tuned_workspace* raw = nullptr;
             rc = rk_npu_mm_tuned_workspace_create(domain, &s, &raw);
@@ -913,8 +632,7 @@ static int autotune_search(rk_npu_iommu_domain* domain, const rk_npu_mm_autotune
             if (!valid) {
                 if (c.verbose) std::fprintf(stderr, "MM rejected tile=%d Ntile=%d A=%d C=%d split=%d max_abs=%.6g\n",
                     s.m_tile, s.options.n_tile, int(s.options.a_layout), int(s.options.c_layout), s.options.split_k, max_error);
-                progress.advance();
-                continue;
+                return RK_NPU_OK;
             }
             s.total_us = score.total_us; s.robust_us = score.robust_us;
             s.jitter_pct = score.jitter_pct; s.max_abs_error = max_error;
@@ -928,30 +646,55 @@ static int autotune_search(rk_npu_iommu_domain* domain, const rk_npu_mm_autotune
                 });
                 if (it == per_layout.end()) per_layout.push_back(s);
                 else if (s.total_us < it->total_us) *it = s;
+                return RK_NPU_OK;
             }
-            if (!final) { progress.advance(); continue; }
             if (!found || s.total_us < best.total_us) best = s;
             if (!found || s.robust_us < robust.robust_us) robust = s;
             found = true;
-            progress.advance();
+            return RK_NPU_OK;
+        };
+        auto phase = [&](const char* name, auto first, auto last, bool final) -> int {
+            progress.begin(name, size_t(last - first));
+            for (; first != last; ++first) {
+                const int status = measure(*first, final);
+                if (status) return status;
+                progress.advance();
+            }
+            return RK_NPU_OK;
+        };
+        if (gelu || c.dtype != RK_NPU_MM_F16) {
+            rc = phase("search", search.begin(), search.end(), true);
+        } else {
+            auto refine = [&](auto first, auto last, bool include_baseline) -> int {
+                per_layout.clear();
+                int status = phase("coarse", first, last, false);
+                if (status) return status;
+                std::vector<rk_npu_mm_strategy> trials;
+                if (include_baseline) trials.push_back(baseline(c));
+                for (const auto& seed : per_layout) {
+                    for (int io : {seed.fused_io, 1 - seed.fused_io}) {
+                        if (io && (c.host_type != RK_NPU_MM_HOST_F32 || seed.k_tile)) continue;
+                        for (int cap : task_caps(seed)) {
+                            auto trial = seed;
+                            trial.task_m_tile = cap;
+                            trial.fused_io = io;
+                            Plan plan(nullptr, rk_npu_mm_plan_free);
+                            if (!make_plan(trial, plan)) trials.push_back(trial);
+                        }
+                    }
+                }
+                return phase("refine", trials.begin(), trials.end(), true);
+            };
+            const auto split = search.begin() + shortlist_partitions(search, costs, c.verbose != 0);
+            rc = refine(search.begin(), split, true);
+            if (!rc && !found && split != search.end()) rc = refine(split, search.end(), false);
         }
-        if (!found) {
-            retry = layout_count < all_candidates;
-            return RK_NPU_ERR_PARAM;
-        }
+        if (rc || !found) return rc ? rc : RK_NPU_ERR_PARAM;
         if (fastest) *fastest = best;
         if (stable) *stable = robust;
         return RK_NPU_OK;
     } catch (const std::bad_alloc&) { return RK_NPU_ERR_NOMEM; }
 }
-static int autotune_impl(rk_npu_iommu_domain* domain, const rk_npu_mm_autotune_config* src,
-    rk_npu_mm_strategy* fastest, rk_npu_mm_strategy* stable) {
-    bool retry = false;
-    const int rc = autotune_search(domain, src, fastest, stable, true, retry);
-    if (retry) return autotune_search(domain, src, fastest, stable, false, retry);
-    return rc;
-}
-
 extern "C" int rk_npu_mm_autotune(rk_npu_iommu_domain* domain,
     const rk_npu_mm_autotune_config* c,rk_npu_mm_strategy* fastest,rk_npu_mm_strategy* stable) {
     return autotune_impl(domain,c,fastest,stable);
@@ -987,7 +730,7 @@ extern "C" int rk_npu_mm_autotune_cached(rk_npu_iommu_domain* domain,
         if (rc) return rc;
         const auto identity = key(domain->ctx, c);
         rc = tune::save_cache(path_for(identity, directory), [&](std::ostream& out) {
-            out << "RKMM1";
+            out << "RKMM2";
             for (auto v : identity) out << ' ' << v;
             out << '\n' << std::setprecision(17);
             write_strategy(out, f); write_strategy(out, s);
