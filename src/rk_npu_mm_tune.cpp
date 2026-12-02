@@ -30,8 +30,14 @@ namespace tune = rknpu2_matmul_open::tune;
 namespace bits = rknpu2_matmul_open::bits;
 namespace detail = rknpu2_matmul_open::detail;
 namespace {
-// Bump when candidate generation, layouts, execution or validation changes.
+// Bump when legal strategy geometry, layouts, execution or validation change.
 uint32_t revision_for(rk_npu_mm_dtype type) { return type == RK_NPU_MM_F16 ? 7 : 1; }
+constexpr int kMaxFullK = 5120;
+constexpr int kWideKTile = 4096;
+constexpr int kMaxTaskN = 8192;
+bool requires_k_partition(rk_npu_mm_dtype dtype, int k) {
+    return dtype == RK_NPU_MM_F16 && k > kMaxFullK;
+}
 int environment_k_mode() {
     const char* value=std::getenv("RK_NPU_MM_K_TILING");
     if(!value || !*value || !std::strcmp(value,"fp16") || !std::strcmp(value,"on") || !std::strcmp(value,"1"))return 1;
@@ -154,6 +160,8 @@ int normalize(const rk_npu_mm_autotune_config* src, rk_npu_mm_autotune_config& c
         (c.with_bias != 0 && c.with_bias != 1) ||
         (c.allow_k_tiling != 0 && c.allow_k_tiling != 1) ||
         c.warmup < 0 || c.loops < 1 || c.repeats < 1) return RK_NPU_ERR_PARAM;
+    if (requires_k_partition(c.dtype, c.K) && !c.allow_k_tiling)
+        return RK_NPU_MM_ERR_UNSUPPORTED;
     if (!c.allowed_npu_core_mask) c.allowed_npu_core_mask = 7;
     const auto mask = c.allowed_npu_core_mask;
     if (mask != 1 && mask != 2 && mask != 4 && mask != 3 && mask != 7) return RK_NPU_ERR_PARAM;
@@ -173,6 +181,8 @@ int make_plan(const rk_npu_mm_strategy& s, Plan& p) {
         (s.with_bias != 0 && s.with_bias != 1) ||
         s.options.split_k != 0 || (s.fused_io != 0 && s.fused_io != 1) ||
         s.k_tile < 0 || (s.k_tile && s.dtype != RK_NPU_MM_F16) ||
+        (requires_k_partition(s.dtype, s.K) && (!s.k_tile || s.k_tile > kWideKTile)) ||
+        (s.N > kMaxTaskN && (!s.options.n_tile || s.options.n_tile > kMaxTaskN)) ||
         (s.fused_io && (s.dtype != RK_NPU_MM_F16 || s.host_type != RK_NPU_MM_HOST_F32 || s.k_tile)))
         return RK_NPU_ERR_PARAM;
     rk_npu_mm_desc d;
@@ -193,6 +203,8 @@ rk_npu_mm_strategy baseline(const rk_npu_mm_autotune_config& c) {
     s.options.allowed_npu_core_mask = c.allowed_npu_core_mask;
     s.options.timeout_ms = c.timeout_ms;
     s.options.split_k = 0;
+    if (requires_k_partition(c.dtype, c.K)) s.k_tile = kWideKTile;
+    if (c.N > kMaxTaskN) s.options.n_tile = kMaxTaskN / 2;
     s.cpu_core_mask = c.allowed_cpu_core_mask;
     s.cpu_threads = __builtin_popcountll(s.cpu_core_mask);
     s.tuning_revision = revision_for(c.dtype);
@@ -214,13 +226,32 @@ std::vector<int> task_caps(const rk_npu_mm_strategy& s) {
 }
 std::vector<int> k_tiles(int k) {
     std::vector<int> result;
-    for(int tile:{256,512,1024,2048,align_up(ceil_div(k,2),32),align_up(ceil_div(k,3),32)})
-        if(tile<k && ceil_div(k,tile)<=32)result.push_back(tile);
+    for (int tile : {256, 512, 1024, 2048, align_up(ceil_div(k, 2), 32), align_up(ceil_div(k, 3), 32)})
+        if (tile < k && ceil_div(k, tile) <= 32
+            && (!requires_k_partition(RK_NPU_MM_F16, k) || tile <= kWideKTile))
+            result.push_back(tile);
+    if (requires_k_partition(RK_NPU_MM_F16, k)) result.push_back(kWideKTile);
     std::sort(result.begin(),result.end());
     result.erase(std::unique(result.begin(),result.end()),result.end());
     return result;
 }
-std::vector<rk_npu_mm_strategy> candidates(const rk_npu_mm_autotune_config& c) {
+using PartitionCosts = std::map<int, double>;
+
+double partition_bytes(const rk_npu_mm_strategy& strategy, const rk_npu_mm_info& plan) {
+    const int padded_n = align_up(strategy.N, 32);
+    const int n_tiles = strategy.options.n_tile
+        ? ceil_div(padded_n, strategy.options.n_tile) : 1;
+    const int m_tiles = plan.device.num_tasks / plan.split_count / n_tiles;
+    const double weight = double(plan.device.weight_bytes) * m_tiles;
+    const double input = double(plan.device.input_bytes) * n_tiles;
+    // Estimate partial traffic as one write per split and one read per merge.
+    const double partials = double(strategy.m_tile) * padded_n * sizeof(uint16_t)
+        * (2 * plan.split_count - 1);
+    return (weight + input + partials) * ceil_div(strategy.M, strategy.m_tile);
+}
+
+std::vector<rk_npu_mm_strategy> candidates(const rk_npu_mm_autotune_config& c,
+                                           PartitionCosts* partition_costs = nullptr) {
     const auto base = baseline(c);
     std::vector<rk_npu_mm_strategy> result;
     // Always measure the production fallback first.
@@ -236,13 +267,14 @@ std::vector<rk_npu_mm_strategy> candidates(const rk_npu_mm_autotune_config& c) {
     const int an = align_up(c.N, 32);
     std::vector<int> tiles{0};
     const std::vector<int> n_values = c.dtype == RK_NPU_MM_F16
-        ? std::vector<int>{128,256,512,1024,2048} : std::vector<int>{256,512,1024};
+        ? std::vector<int>{128,256,512,1024,2048,4096} : std::vector<int>{256,512,1024};
     for (int nt : n_values) if (nt < an) tiles.push_back(nt);
     const int balanced = align_up(ceil_div(an, __builtin_popcount(c.allowed_npu_core_mask)), 32);
     if (balanced < an) tiles.push_back(balanced);
     std::sort(tiles.begin(), tiles.end());
     tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
-    std::vector<int> kt{0};
+    std::vector<int> kt;
+    if (!base.k_tile) kt.push_back(0);
     if(c.dtype==RK_NPU_MM_F16 && c.allow_k_tiling && c.K>1024) {
         auto tiles=k_tiles(c.K);kt.insert(kt.end(),tiles.begin(),tiles.end());
     }
@@ -257,13 +289,38 @@ std::vector<rk_npu_mm_strategy> candidates(const rk_npu_mm_autotune_config& c) {
             s.fused_io = c.dtype == RK_NPU_MM_F16 && c.host_type == RK_NPU_MM_HOST_F32 && !tile_k;
             s.options.a_layout = static_cast<rk_npu_mm_layout>(a);
             s.options.c_layout = static_cast<rk_npu_mm_layout>(d);
-            if (m == 128 && !nt && !tile_k && a == 1 && d == 1 && !s.fused_io) continue;
+            if (m == base.m_tile && nt == base.options.n_tile && tile_k == base.k_tile &&
+                a == 1 && d == 1 && !s.fused_io) continue;
             Plan p(nullptr, rk_npu_mm_plan_free);
-            if (!make_plan(s, p)) result.push_back(s);
+            if (make_plan(s, p)) continue;
+            result.push_back(s);
+            if (partition_costs && tile_k) {
+                rk_npu_mm_info info{};
+                if (rk_npu_mm_plan_get_info(p.get(), &info)) continue;
+                const double bytes = partition_bytes(s, info);
+                auto [it, inserted] = partition_costs->try_emplace(tile_k, bytes);
+                if (!inserted) it->second = std::min(it->second, bytes);
+            }
         }
     }
     return result;
 }
+
+void shortlist_partitions(std::vector<rk_npu_mm_strategy>& search,
+                          const PartitionCosts& costs, bool verbose) {
+    if (costs.size() <= 2) return;
+    std::vector<std::pair<int, double>> ranked(costs.begin(), costs.end());
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        return a.second == b.second ? a.first > b.first : a.second < b.second;
+    });
+    const int first = ranked[0].first, second = ranked[1].first;
+    if (verbose) std::fprintf(stderr, "MM split-K shortlist: %d, %d plus baseline and full K\n", first, second);
+    // Keep the baseline even when it needs a K partition.
+    search.erase(std::remove_if(search.begin() + 1, search.end(), [&](const auto& s) {
+        return s.k_tile && s.k_tile != first && s.k_tile != second;
+    }), search.end());
+}
+
 struct CpuScope {
     int threads, old_threads = omp_get_max_threads(), old_dynamic = omp_get_dynamic();
     std::vector<cpu_set_t> saved;
@@ -521,8 +578,8 @@ extern "C" int rk_npu_mm_tuned_run(rk_npu_mm_tuned_workspace* w, const void* inp
     return RK_NPU_OK;
 }
 
-static int autotune_impl(rk_npu_iommu_domain* domain,
-    const rk_npu_mm_autotune_config* src, rk_npu_mm_strategy* fastest, rk_npu_mm_strategy* stable) {
+static int autotune_search(rk_npu_iommu_domain* domain, const rk_npu_mm_autotune_config* src,
+    rk_npu_mm_strategy* fastest, rk_npu_mm_strategy* stable, bool shortlist, bool& retry) {
     if (!domain || !domain->ctx || (!fastest && !stable)) return RK_NPU_ERR_PARAM;
     rk_npu_mm_autotune_config c;
     int rc = normalize(src, c);
@@ -555,7 +612,11 @@ static int autotune_impl(rk_npu_iommu_domain* domain,
         bool found = false;
         struct SharedWeight {Weight value{nullptr,rk_npu_mm_packed_b_free};double us=0;};
         std::map<std::pair<int,int>,SharedWeight> common_weights;
-        auto search = candidates(c);
+        PartitionCosts costs;
+        const bool score_partitions = shortlist && c.dtype == RK_NPU_MM_F16 && c.allow_k_tiling;
+        auto search = candidates(c, score_partitions ? &costs : nullptr);
+        const size_t all_candidates = search.size();
+        shortlist_partitions(search, costs, c.verbose != 0);
         const size_t layout_count = search.size();
         SearchProgress progress(c);
         progress.begin(c.dtype == RK_NPU_MM_F16 ? "coarse" : "search", layout_count);
@@ -658,12 +719,23 @@ static int autotune_impl(rk_npu_iommu_domain* domain,
             found = true;
             progress.advance();
         }
-        if (!found) return RK_NPU_ERR_PARAM;
+        if (!found) {
+            retry = layout_count < all_candidates;
+            return RK_NPU_ERR_PARAM;
+        }
         if (fastest) *fastest = best;
         if (stable) *stable = robust;
         return RK_NPU_OK;
     } catch (const std::bad_alloc&) { return RK_NPU_ERR_NOMEM; }
 }
+static int autotune_impl(rk_npu_iommu_domain* domain, const rk_npu_mm_autotune_config* src,
+    rk_npu_mm_strategy* fastest, rk_npu_mm_strategy* stable) {
+    bool retry = false;
+    const int rc = autotune_search(domain, src, fastest, stable, true, retry);
+    if (retry) return autotune_search(domain, src, fastest, stable, false, retry);
+    return rc;
+}
+
 extern "C" int rk_npu_mm_autotune(rk_npu_iommu_domain* domain,
     const rk_npu_mm_autotune_config* c,rk_npu_mm_strategy* fastest,rk_npu_mm_strategy* stable) {
     return autotune_impl(domain,c,fastest,stable);

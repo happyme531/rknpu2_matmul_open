@@ -204,6 +204,30 @@ void k_tile_tests(Device& d) {
       }
     std::puts("FP16 K tiles / device reduce PASS");
 }
+void wide_linear(Device& d) {
+    for (auto shape : {std::vector<int>{256, 17216, 1152}, {256, 4608, 17216}}) {
+        rk_npu_mm_autotune_config c;
+        rk_npu_mm_autotune_config_init(&c, shape[0], shape[2], shape[1]);
+        c.with_bias = 1;
+        c.allow_k_tiling = 1;
+        Data data(c);
+        rk_npu_mm_strategy fallback{};
+        CHECK(!rk_npu_mm_strategy_default(&c, &fallback));
+        if (c.K > 5120) CHECK(fallback.k_tile == 4096);
+        if (c.N > 8192) CHECK(fallback.options.n_tile == 4096);
+        auto work = workspace(d, fallback);
+        rk_npu_mm_tuned_weights* raw = nullptr;
+        CHECK(!rk_npu_mm_tuned_weights_create(d.domain, &c, data.b.data(), data.b.size() * 2,
+                                               nullptr, &raw));
+        std::unique_ptr<rk_npu_mm_tuned_weights, decltype(&rk_npu_mm_tuned_weights_free)>
+            weights(raw, rk_npu_mm_tuned_weights_free);
+        CHECK(!rk_npu_mm_tuned_run_weights(work.get(), data.a.data(), data.a.size() * 2,
+                                            weights.get(), data.bias.data(), data.out.data(),
+                                            data.out.size() * 2));
+        data.verify(false);
+    }
+}
+
 void panel_fp16(Device& d) {
     for (auto shape : {std::vector<int>{32,96,35}, {32,97,35}, {32,1024,160}, {64,1536,160}, {32,4096,160}, {129,1024,160}}) {
         for (auto host : {RK_NPU_MM_HOST_STORAGE, RK_NPU_MM_HOST_F32}) {
@@ -245,13 +269,14 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
         if (mode == "--help" || argc == 1) {
-            std::puts("Usage: test_mm_tune --cpu|--fp16|--bf16|--panel-fp16|--k-tiles");
+            std::puts("Usage: test_mm_tune --cpu|--fp16|--bf16|--panel-fp16|--k-tiles|--wide");
             return 0;
         }
         CHECK(argc == 2 && (mode == "--cpu" || mode == "--fp16" || mode == "--bf16" ||
-                           mode == "--panel-fp16" || mode == "--k-tiles"));
+                           mode == "--panel-fp16" || mode == "--k-tiles" || mode == "--wide"));
         if (mode == "--cpu") { cpu_tests(); return 0; }
         Device d;
+        if (mode == "--wide") { wide_linear(d); return 0; }
         if (mode == "--k-tiles") { k_tile_tests(d); return 0; }
         if (mode == "--panel-fp16") { panel_fp16(d); return 0; }
         const auto type = mode == "--bf16" ? RK_NPU_MM_BF16 : RK_NPU_MM_F16;
