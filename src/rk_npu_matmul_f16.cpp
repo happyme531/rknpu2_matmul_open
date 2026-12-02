@@ -43,13 +43,52 @@
 #include <algorithm>
 #include <new>
 #include <climits>
+#include <cmath>
 #include <iterator>
 
 namespace {
 using FloatPrecision = rknpu2_matmul_open::detail::FloatPrecision;
 int element_bytes(FloatPrecision p) { return p == FloatPrecision::TF32 ? 4 : 2; }
 int k_atom(FloatPrecision p) { return 64 / element_bytes(p); }
-int query_common(const rk_npu_matmul_f16_config*, FloatPrecision, rk_npu_matmul_sizes*, int task_m_tile = 0);
+enum class Epilogue { None, BiasGeluTanh };
+constexpr int kGeluPanel = 8;
+constexpr int kGeluLutWords = 2 * (1 + 513);
+constexpr int kMaxGeluTasks = 4095;
+
+int query_common(const rk_npu_matmul_f16_config*, FloatPrecision, rk_npu_matmul_sizes*,
+                 int task_m_tile = 0, Epilogue = Epilogue::None);
+
+int output_element_bytes(FloatPrecision precision, Epilogue epilogue) {
+    return epilogue == Epilogue::BiasGeluTanh ? 4 : element_bytes(precision);
+}
+
+int64_t panel_notch(int aligned_n, int panel, int output_bytes) {
+    return int64_t(aligned_n / (16 / output_bytes) - 1) * panel;
+}
+
+int task_cap(const rk_npu_matmul_f16_config& cfg, int cap, Epilogue epilogue) {
+    // One panel can write directly to its DMA base, without a row gap.
+    return epilogue == Epilogue::BiasGeluTanh &&
+        panel_notch(align_up(cfg.N, 32), kGeluPanel, 4) > 8191 ? kGeluPanel : cap;
+}
+
+const std::vector<uint64_t>& gelu_lut() {
+    static const auto table = [] {
+        std::vector<uint64_t> words;
+        words.reserve(kGeluLutWords);
+        for (int bank = 0; bank < 2; ++bank) {
+            words.push_back(E(T_DPU, 0x4100, uint32_t(2 | bank) << 16));
+            for (int i = 0; i <= 512; ++i) {
+                const double x = double(i + (bank ? 0 : -512)) / 128.;
+                const double y = .5 * x * (1. + std::tanh(.7978845608028654 * (x + .044715 * x * x * x)));
+                const int code = std::clamp(int(std::nearbyint(y * 8192.)), -32768, 32767);
+                words.push_back(E(T_DPU, 0x4104, !bank && !i ? 0u : uint32_t(code)));
+            }
+        }
+        return words;
+    }();
+    return table;
+}
 
 /* fp16-specific CBUF budget / pipeline constants (from gemm.py) */
 constexpr int FP16_BYTES               = 2;
@@ -141,7 +180,8 @@ inline int operand_block_elems(int align_out, int tile_m) {
     return (align_out / FEATURE_ATOMIC) * 24 * tile_m;   /* 24*m per 16-channel surface */
 }
 
-bool valid_config(const rk_npu_matmul_f16_config* cfg) {
+bool valid_config(const rk_npu_matmul_f16_config* cfg, int task_m_tile = 0,
+                  Epilogue epilogue = Epilogue::None) {
     if (!cfg || cfg->M <= 0 || cfg->N <= 0 || cfg->K <= 0 ||
         (cfg->op != RK_NPU_FUSE_NONE &&
          cfg->op != RK_NPU_FUSE_MUL &&
@@ -158,7 +198,12 @@ bool valid_config(const rk_npu_matmul_f16_config* cfg) {
     if (aw && !(d_native(*cfg) || dw == aw)) return false;
     if (!aw && dw && !(cfg->a_layout == RK_NPU_F16_A_LAYOUT_NORMAL && dw == 8)) return false;
     if ((aw == 8 && cfg->K > 1024) || (aw == 16 && cfg->K > 2048)) return false;
-    if (dw && int64_t(align_up(cfg->N, 32) / 8 - 1) * dw > 8191) return false;
+    const bool gelu = epilogue == Epilogue::BiasGeluTanh;
+    if (gelu && (cfg->op != RK_NPU_FUSE_NONE || dw != kGeluPanel || cfg->N > 32768 ||
+                 cfg->n_tile > 8192 || (!cfg->n_tile && cfg->N > 8192))) return false;
+    if (dw && task_m_tile != dw &&
+        panel_notch(align_up(cfg->N, 32), dw, output_element_bytes(FloatPrecision::F16, epilogue)) > 8191)
+        return false;
     if (cfg->n_tile < 0 || (cfg->n_tile > 0 &&
         ((cfg->n_tile % MIN_CHANNEL_TILE) != 0 ||
          cfg->n_tile > align_up(cfg->N, MIN_CHANNEL_TILE) ||
@@ -225,7 +270,9 @@ void make_f16_regs(std::vector<uint64_t>& v, int m, int full_M, int full_N, int 
                    uint64_t in_dma, uint64_t wt_dma, uint64_t out_dma,
                    rk_npu_fuse_op op, uint64_t operand_dma,
                    int plan_data_banks, bool native_a, bool native_d, int aw, int dw,
-                   rknpu2_matmul_open::detail::FloatPrecision precision) {
+                   FloatPrecision precision, Epilogue epilogue = Epilogue::None,
+                   uint64_t bias_dma = 0, bool load_lut = false, int* weight_word = nullptr) {
+    const bool gelu = epilogue == Epilogue::BiasGeluTanh;
     Layout L = gemm_layout(N, K, op != RK_NPU_FUSE_NONE, precision);
     const int align_in = L.align_in, align_out = L.align_out, eff_k = L.eff_k;
     const int bytes = element_bytes(precision), ka = k_atom(precision);
@@ -237,8 +284,10 @@ void make_f16_regs(std::vector<uint64_t>& v, int m, int full_M, int full_N, int 
     /* TF32 uses four-byte operands and FP32 DPU input/processing/output.
      * Legacy fused operations remain FP16-only. */
     const uint32_t proc_precision = static_cast<uint32_t>(precision);
-    const uint32_t dpu_precision = precision == FloatPrecision::TF32 ? 5u : proc_precision;
-    const uint32_t out_precision = dpu_precision, size_e = bytes - 1;
+    const uint32_t dpu_precision = gelu || precision == FloatPrecision::TF32 ? 5u : proc_precision;
+    const uint32_t out_precision = dpu_precision;
+    const int output_bytes = output_element_bytes(precision, epilogue);
+    const uint32_t size_e = output_bytes - 1;
 
     int even_rows_per_two_banks = (ceil_div(2 * CBUF_BANK_SIZE, input_row_bytes) + 1) & ~1;
     /* m+1 is the hardware-validated conservative FC grain count. Too-small
@@ -288,12 +337,15 @@ void make_f16_regs(std::vector<uint64_t>& v, int m, int full_M, int full_N, int 
         : (1u << 4);
     const uint32_t dst_w = dw ? uint32_t(dw - 1) : native_d ? (uint32_t)(m - 1) : 0u;
     const uint32_t dst_h = dw ? uint32_t(m / dw - 1) : native_d ? 0u : (uint32_t)(m - 1);
-    if (dw) notch_val = (align_up(full_N, 32) / (16 / bytes) - 1) * dw;
+    if (dw) {
+        notch_val = panel_notch(align_up(full_N, 32), dw, output_bytes);
+        if (m == dw && notch_val > 8191) notch_val = 0;
+    }
     const uint32_t dst_notch = native_d
         ? 0u
         : ((uint32_t)notch_val << 16) | (uint32_t)notch_val;
     const uint32_t wdma_size1 = (dst_h << 16) | dst_w;
-    const uint32_t surface_add = dw ? uint32_t(dw * bytes * 16) : native_d
+    const uint32_t surface_add = dw ? uint32_t(dw * output_bytes * 16) : native_d
         ? (uint32_t)full_M * bytes * 16u
         : (uint32_t)bytes << 4;
 
@@ -305,7 +357,11 @@ void make_f16_regs(std::vector<uint64_t>& v, int m, int full_M, int full_N, int 
          * look redundant, but omitting the CBUF/DCOMP preamble or stale-state
          * clears makes the large-K path depend on prior NPU register state. */
         v.clear();
-        v.reserve(108);
+        v.reserve(108 + (gelu ? 18 : 0) + (load_lut ? kGeluLutWords : 0));
+        if (load_lut) {
+            const auto& table = gelu_lut();
+            v.insert(v.end(), table.begin(), table.end());
+        }
         v.push_back(E(T_CNA,  R_CNA_CBUF_CON0, ((uint32_t)(RK_CBUF_BANKS-data_banks)<<4)|data_banks));
         v.push_back(E(T_CNA,  R_CNA_DCOMP_REGNUM, 0));
         v.push_back(E(T_CNA,  R_CNA_DCOMP_CTRL, 0));
@@ -340,6 +396,7 @@ void make_f16_regs(std::vector<uint64_t>& v, int m, int full_M, int full_N, int 
         v.push_back(E(T_CNA,  R_CNA_FC_DATA_SIZE1, align_in));
         v.push_back(E(T_CNA,  R_CNA_DCOMP_CTRL, 0));
         v.push_back(E(T_CNA,  R_CNA_DCOMP_REGNUM, 0));
+        if (weight_word) *weight_word = int(v.size());
         v.push_back(E(T_CNA,  R_CNA_DCOMP_ADDR0, (uint32_t)wt_dma));
         for (uint32_t reg = 0x1140; reg < 0x1180; reg += 4)
             v.push_back(E(T_CNA, reg, 0));
@@ -360,7 +417,7 @@ void make_f16_regs(std::vector<uint64_t>& v, int m, int full_M, int full_N, int 
         v.push_back(E(T_DPU,  R_DATA_CUBE_HEIGHT, dst_h));
         v.push_back(E(T_DPU,  R_DATA_CUBE_NOTCH, dst_notch));
         v.push_back(E(T_DPU,  R_DATA_CUBE_CHANNEL, ((uint32_t)(align_out-1)<<16)|(align_out-1)));
-        v.push_back(E(T_DPU,  R_BS_CFG, 0x53));
+        v.push_back(E(T_DPU,  R_BS_CFG, gelu ? 0x20150 : 0x53));
         v.push_back(E(T_DPU,  0x4044, 0));
         v.push_back(E(T_DPU,  0x4048, 0));
         v.push_back(E(T_DPU,  0x404c, 0));
@@ -368,23 +425,36 @@ void make_f16_regs(std::vector<uint64_t>& v, int m, int full_M, int full_N, int 
         v.push_back(E(T_DPU,  0x4054, 0));
         v.push_back(E(T_DPU,  R_WDMA_SIZE_0, align_out-1));
         v.push_back(E(T_DPU,  R_WDMA_SIZE_1, wdma_size1));
-        v.push_back(E(T_DPU,  R_BN_CFG, 0x53));
-        v.push_back(E(T_DPU,  0x4064, 0));
-        v.push_back(E(T_DPU,  0x4068, 0));
+        v.push_back(E(T_DPU,  R_BN_CFG, gelu ? 0x20040 : 0x53));
+        v.push_back(E(T_DPU,  0x4064, gelu ? 0x80000000 : 0));
+        v.push_back(E(T_DPU,  0x4068, gelu ? 0x6c000000 : 0));
         v.push_back(E(T_DPU,  0x406c, 0));
-        v.push_back(E(T_DPU,  R_EW_CFG, EW_CFG_BYPASS));
+        v.push_back(E(T_DPU,  R_EW_CFG, gelu ? 0x302 : EW_CFG_BYPASS));
         v.push_back(E(T_DPU,  R_EW_CVT_OFFSET, 0));
         v.push_back(E(T_DPU,  R_EW_CVT_SCALE, 1));
         v.push_back(E(T_DPU,  R_EW_RELUX, 0));
         v.push_back(E(T_DPU,  0x4080, 0));
-        v.push_back(E(T_DPU,  R_OUT_CVT_SCALE, (bytes == 2 ? (1u<<16) : 0u)|1u));
+        v.push_back(E(T_DPU,  R_OUT_CVT_SCALE, (output_bytes == 2 ? (1u<<16) : 0u)|1u));
         v.push_back(E(T_DPU,  0x4088, 0));
         for (uint32_t reg = 0x4090; reg <= 0x40ac; reg += 4)
             v.push_back(E(T_DPU, reg, 0));
         v.push_back(E(T_DPU,  R_SURFACE_ADD, surface_add));
         v.push_back(E(T_DPU,  0x40c4, 0));
-        for (uint32_t reg = 0x4100; reg <= 0x412c; reg += 4)
-            v.push_back(E(T_DPU, reg, 0));
+        constexpr uint32_t lut_cfg[] = {
+            0, 0, 0x68, 0x50500, uint32_t(-16384), 0, 0, 16384, 0, 0, 16384u << 16, 13u << 5
+        };
+        for (size_t i = 0; i < std::size(lut_cfg); ++i)
+            v.push_back(E(T_DPU, 0x4100 + 4 * i, gelu ? lut_cfg[i] : 0));
+        if (gelu) {
+            const std::pair<uint32_t, uint32_t> rdma[] = {
+                {0x5004, 14}, {0x500c, core_size0 & 0xffff}, {0x5010, core_size0 >> 16},
+                {0x5014, uint32_t(align_out - 1)}, {0x5018, 0}, {0x501c, 2},
+                {0x5020, uint32_t(bias_dma)}, {0x5028, 0}, {0x502c, 0},
+                {0x5034, 1}, {0x5038, 0}, {0x5040, 16}, {0x5044, 0x2f8b0},
+                {0x5048, 0}, {0x504c, 0}, {0x5064, 0}, {0x5068, 0x01010101}, {0x506c, 0}
+            };
+            for (auto [reg, value] : rdma) v.push_back(E(T_RDMA, reg, value));
+        }
         return;
     }
 
@@ -473,24 +543,35 @@ void make_f16_regs(std::vector<uint64_t>& v, int m, int full_M, int full_N, int 
 struct BuildMeta {
     int num_tasks, input_row_bytes, row_stride_bytes, align_out;
     uint64_t output_bytes;
-    std::vector<int> base, body_size, start, tile;
+    std::vector<int> base, body_size, start, tile, weight_word;
     std::vector<uint64_t> input_off, weight_off, output_off, operand_off;
 };
+
+struct GeluBuffers {
+    uint64_t input, output, bias;
+};
+
+int core_task_count(int tasks, int cores, int core) {
+    return tasks / cores + (core < tasks % cores);
+}
 
 int build_regcmd(const rk_npu_matmul_f16_config& cfg,
                  uint64_t in_dma, uint64_t wt_dma, uint64_t out_dma, uint64_t operand_dma,
                  rk_npu_mem* regcmd, rk_npu_mem* task, BuildMeta* meta,
                  int batch_count = 1,
                  rknpu2_matmul_open::detail::FloatPrecision precision =
-                     rknpu2_matmul_open::detail::FloatPrecision::F16, int task_m_tile = 0) {
+                     FloatPrecision::F16, int task_m_tile = 0, const GeluBuffers* gelu = nullptr) {
     if (batch_count <= 0) return RK_NPU_ERR_PARAM;
     const int M = cfg.M, N = cfg.N, K = cfg.K;
     const rk_npu_fuse_op op = cfg.op;
     const bool native_a = a_native(cfg);
     const bool native_d = d_native(cfg);
     const int bytes = element_bytes(precision);
+    const auto epilogue = gelu ? Epilogue::BiasGeluTanh : Epilogue::None;
+    task_m_tile = task_cap(cfg, task_m_tile, epilogue);
+    const int output_bytes = output_element_bytes(precision, epilogue);
     const int output_row_bytes_per_channel =
-        op == RK_NPU_FUSE_NONE ? bytes : 2 * bytes;
+        op == RK_NPU_FUSE_NONE ? output_bytes : 2 * bytes;
     const int align_out = std::max(MIN_CHANNEL_TILE,
                                    align_up(N, MIN_CHANNEL_TILE));
     const int n_tile = config_n_tile(cfg);
@@ -513,7 +594,7 @@ int build_regcmd(const rk_npu_matmul_f16_config& cfg,
     meta->num_tasks = batch_count * n_tasks * m_tasks;
 
     rk_npu_matmul_sizes one{};
-    if (query_common(&cfg, precision, &one, task_m_tile) != RK_NPU_OK)
+    if (query_common(&cfg, precision, &one, task_m_tile, epilogue) != RK_NPU_OK)
         return RK_NPU_ERR_PARAM;
     meta->output_bytes = one.output_bytes * (uint64_t)batch_count;
     if (regcmd->size < one.regcmd_bytes * (uint64_t)batch_count ||
@@ -533,7 +614,9 @@ int build_regcmd(const rk_npu_matmul_f16_config& cfg,
     meta->output_off.resize(meta->num_tasks);
     meta->operand_off.resize(meta->num_tasks);
     std::vector<std::vector<uint64_t>> bodies(meta->num_tasks);
-    int off = 0, ti = 0;
+    int off = 0, ti = 0, core = 0, next_lut_task = 0;
+    const int cores = __builtin_popcount(effective_core_mask(cfg.core_mask, meta->num_tasks));
+    if (gelu) meta->weight_word.resize(meta->num_tasks);
     for (int b = 0; b < batch_count; ++b) {
         const uint64_t batch_input_off = (uint64_t)b * one.input_bytes;
         const uint64_t batch_weight_off = (uint64_t)b * one.weight_bytes;
@@ -554,18 +637,25 @@ int build_regcmd(const rk_npu_matmul_f16_config& cfg,
                                                 : meta->input_row_bytes);
                 meta->weight_off[ti] = batch_weight_off + tile_weight_off;
                 meta->output_off[ti] = d_panel(cfg)
-                    ? batch_output_off + uint64_t(n_start) * d_panel(cfg) * bytes + uint64_t(start) * align_out * bytes
+                    ? batch_output_off + uint64_t(n_start) * d_panel(cfg) * output_bytes + uint64_t(start) * align_out * output_bytes
                     : batch_output_off + tile_output_off +
                     (uint64_t)start * (native_d
                         ? FP16_NATIVE_ROW_BYTES
                         : tile_layout.align_out * output_row_bytes_per_channel);
                 meta->operand_off[ti] = batch_operand_off + tile_operand_off;
+                // Reinstall the table on the first task of every participating core.
+                const bool load_lut = gelu && ti == next_lut_task;
+                if (load_lut) next_lut_task += core_task_count(meta->num_tasks, cores, core++);
+                int weight_word = 0;
                 make_f16_regs(bodies[ti], tile_m, M, N, tile_n, K,
                               in_dma + meta->input_off[ti],
                               wt_dma + meta->weight_off[ti],
                               out_dma + meta->output_off[ti],
                               op, operand_dma + meta->operand_off[ti],
-                              plan_data_banks, native_a, native_d, a_panel(cfg), d_panel(cfg), precision);
+                              plan_data_banks, native_a, native_d, a_panel(cfg), d_panel(cfg), precision,
+                              epilogue, gelu ? gelu->bias + uint64_t(n_start) * 4 : 0,
+                              load_lut, gelu ? &weight_word : nullptr);
+                if (gelu) meta->weight_word[ti] = off + weight_word;
                 meta->base[ti] = off;
                 meta->body_size[ti] = (int)bodies[ti].size();
                 meta->start[ti] = start;
@@ -581,7 +671,9 @@ int build_regcmd(const rk_npu_matmul_f16_config& cfg,
         }
     }
     /* fused ops enable the DPU-RDMA unit (0x1d); plain matmul uses 0xd. */
-    rknpu2_matmul_open::detail::ChainCfg chain_cfg = (op == RK_NPU_FUSE_NONE) ? rknpu2_matmul_open::detail::ChainCfg{ (6u<<1)|1u, 0u, 0xdu }
+    rknpu2_matmul_open::detail::ChainCfg chain_cfg = gelu
+        ? rknpu2_matmul_open::detail::ChainCfg{0x1d, 0, 0x1d}
+        : (op == RK_NPU_FUSE_NONE) ? rknpu2_matmul_open::detail::ChainCfg{ (6u<<1)|1u, 0u, 0xdu }
                                                          : rknpu2_matmul_open::detail::ChainCfg{ 0x1du, 1u, 0x1du };
     rknpu2_matmul_open::detail::write_chain(cmd, tk, regcmd->dma_addr, bodies, meta->base, chain_cfg);
     return RK_NPU_OK;
@@ -599,13 +691,17 @@ extern "C" void rk_npu_matmul_f16_config_init(rk_npu_matmul_f16_config* cfg,
 
 namespace {
 int query_common(const rk_npu_matmul_f16_config* cfg, FloatPrecision precision,
-                 rk_npu_matmul_sizes* out, int task_m_tile) {
-    if (!valid_config(cfg) || !out) return RK_NPU_ERR_PARAM;
+                 rk_npu_matmul_sizes* out, int task_m_tile, Epilogue epilogue) {
+    if (!cfg || !out || task_m_tile < 0) return RK_NPU_ERR_PARAM;
+    task_m_tile = task_cap(*cfg, task_m_tile, epilogue);
+    if (!valid_config(cfg, task_m_tile, epilogue)) return RK_NPU_ERR_PARAM;
+    const bool gelu = epilogue == Epilogue::BiasGeluTanh;
+    if (gelu && precision != FloatPrecision::F16) return RK_NPU_ERR_PARAM;
     if (precision != FloatPrecision::F16 && precision != FloatPrecision::BF16 &&
         precision != FloatPrecision::TF32) return RK_NPU_ERR_PARAM;
     if (precision != FloatPrecision::F16 && cfg->op != RK_NPU_FUSE_NONE)
         return RK_NPU_ERR_PARAM;
-    if (task_m_tile < 0 || (precision != FloatPrecision::F16 && (a_panel(*cfg) || d_panel(*cfg))))
+    if (precision != FloatPrecision::F16 && (a_panel(*cfg) || d_panel(*cfg)))
         return RK_NPU_ERR_PARAM;
     const int bytes = element_bytes(precision);
     const int M = cfg->M, N = cfg->N, K = cfg->K;
@@ -622,8 +718,9 @@ int query_common(const rk_npu_matmul_f16_config* cfg, FloatPrecision precision,
     if (m_tile < 1) return RK_NPU_ERR_PARAM;
     int num_tasks = ceil_div(M, m_tile) * ceil_div(align_out, n_tile);
 
-    /* body = 108 plain-path regs; legacy fused adds EW + DPU-RDMA regs. */
-    const int body = (op == RK_NPU_FUSE_NONE) ? 108 : 45 + 3 + 18 + 2;
+    if (gelu && num_tasks > kMaxGeluTasks) return RK_NPU_ERR_PARAM;
+    /* Plain FC initialization, with BRDMA for GELU or the legacy EW program. */
+    const int body = gelu ? 108 + 18 : (op == RK_NPU_FUSE_NONE) ? 108 : 45 + 3 + 18 + 2;
     const int per_task_qwords = align_up(body + 4, 2);
 
     out->input_bytes   = (uint64_t)M * L.align_in * bytes;
@@ -632,11 +729,14 @@ int query_common(const rk_npu_matmul_f16_config* cfg, FloatPrecision precision,
                            ? 0
                            : (uint64_t)operand_block_elems(align_out, M) * FP16_BYTES;
     const int output_row_bytes_per_channel =
-        op == RK_NPU_FUSE_NONE ? bytes : 2 * bytes;
+        op == RK_NPU_FUSE_NONE ? output_element_bytes(precision, epilogue) : 2 * bytes;
     uint64_t out_b = (uint64_t)M * align_out *
                      output_row_bytes_per_channel;
     out->output_bytes  = out_b < 256 ? 256 : out_b;
     out->regcmd_bytes  = (uint64_t)num_tasks * per_task_qwords * 8;
+    if (gelu)
+        out->regcmd_bytes += uint64_t(__builtin_popcount(effective_core_mask(cfg->core_mask, num_tasks))) *
+                             kGeluLutWords * sizeof(uint64_t);
     out->task_bytes    = (uint64_t)num_tasks * sizeof(rknpu_task);
     out->num_tasks     = num_tasks;
     return RK_NPU_OK;
@@ -1059,35 +1159,39 @@ void release_prepared(F16Prepared& p) {
 }
 
 bool configure_prepared(F16Prepared& p, const BuildMeta& meta) {
-    const bool fused = p.cfg.op != RK_NPU_FUSE_NONE;
-    const int window = fused ? (45 + 3 + 18) : 108;
-    p.feat_idx.assign(meta.num_tasks, -1);
-    p.dcomp_idx.assign(meta.num_tasks, -1);
-    p.dst_idx.assign(meta.num_tasks, -1);
-    p.src_idx.assign(meta.num_tasks, -1);
-    p.ew_idx.assign(meta.num_tasks, -1);
-    for (int ti = 0; ti < meta.num_tasks; ++ti) {
-        const int base = meta.base[ti];
-        for (int i = 0; i < window; ++i) {
-            const uint32_t reg = (uint32_t)(p.cmd[base + i] & 0xffff);
-            if      (reg == R_CNA_FEATURE_DATA_ADDR) p.feat_idx[ti]  = base + i;
-            else if (reg == R_CNA_DCOMP_ADDR0)       p.dcomp_idx[ti] = base + i;
-            else if (reg == R_DST_BASE_ADDR)         p.dst_idx[ti]   = base + i;
-            else if (reg == R_RDMA_SRC_BASE)         p.src_idx[ti]   = base + i;
-            else if (reg == R_RDMA_EW_BASE)          p.ew_idx[ti]    = base + i;
+    if (!meta.weight_word.empty()) {
+        p.dcomp_idx = meta.weight_word;
+    } else {
+        const bool fused = p.cfg.op != RK_NPU_FUSE_NONE;
+        const int window = fused ? (45 + 3 + 18) : 108;
+        p.feat_idx.assign(meta.num_tasks, -1);
+        p.dcomp_idx.assign(meta.num_tasks, -1);
+        p.dst_idx.assign(meta.num_tasks, -1);
+        p.src_idx.assign(meta.num_tasks, -1);
+        p.ew_idx.assign(meta.num_tasks, -1);
+        for (int ti = 0; ti < meta.num_tasks; ++ti) {
+            const int base = meta.base[ti];
+            for (int i = 0; i < window; ++i) {
+                const uint32_t reg = (uint32_t)(p.cmd[base + i] & 0xffff);
+                if      (reg == R_CNA_FEATURE_DATA_ADDR) p.feat_idx[ti]  = base + i;
+                else if (reg == R_CNA_DCOMP_ADDR0)       p.dcomp_idx[ti] = base + i;
+                else if (reg == R_DST_BASE_ADDR)         p.dst_idx[ti]   = base + i;
+                else if (reg == R_RDMA_SRC_BASE)         p.src_idx[ti]   = base + i;
+                else if (reg == R_RDMA_EW_BASE)          p.ew_idx[ti]    = base + i;
+            }
+            if (p.feat_idx[ti] < 0 || p.dcomp_idx[ti] < 0 ||
+                p.dst_idx[ti] < 0 ||
+                (fused && (p.src_idx[ti] < 0 || p.ew_idx[ti] < 0)))
+                return false;
         }
-        if (p.feat_idx[ti] < 0 || p.dcomp_idx[ti] < 0 ||
-            p.dst_idx[ti] < 0 ||
-            (fused && (p.src_idx[ti] < 0 || p.ew_idx[ti] < 0)))
-            return false;
+
     }
 
     p.core_mask = effective_core_mask(p.cfg.core_mask, meta.num_tasks);
     const int core_count = __builtin_popcount(p.core_mask & 7u);
     int cursor = 0;
     for (int core = 0; core < core_count; ++core) {
-        const int count = meta.num_tasks / core_count +
-                          (core < meta.num_tasks % core_count ? 1 : 0);
+        const int count = core_task_count(meta.num_tasks, core_count, core);
         p.task_start[core] = (uint32_t)cursor;
         p.task_count[core] = (uint32_t)count;
         cursor += count;
@@ -1115,12 +1219,13 @@ bool configure_prepared(F16Prepared& p, const BuildMeta& meta) {
 bool prepare_common(rk_npu_iommu_domain* domain, int batch_count,
                     const rk_npu_matmul_f16_config* cfg, F16Prepared& p,
                     rknpu2_matmul_open::detail::FloatPrecision precision =
-                        rknpu2_matmul_open::detail::FloatPrecision::F16, int task_m_tile = 0) {
-    if (!domain || !domain->ctx || batch_count <= 0 || !valid_config(cfg) ||
-        (batch_count > 1 && cfg->op != RK_NPU_FUSE_NONE))
+                        FloatPrecision::F16, int task_m_tile = 0, const GeluBuffers* gelu = nullptr) {
+    if (!domain || !domain->ctx || batch_count <= 0 || !cfg ||
+        (batch_count > 1 && (cfg->op != RK_NPU_FUSE_NONE || gelu)))
         return false;
     rk_npu_matmul_sizes one{}, total{};
-    if (query_common(cfg, precision, &one, task_m_tile) != RK_NPU_OK)
+    const auto epilogue = gelu ? Epilogue::BiasGeluTanh : Epilogue::None;
+    if (query_common(cfg, precision, &one, task_m_tile, epilogue) != RK_NPU_OK)
         return false;
     if (batch_count == 1) total = one;
     else if (rknpu2_matmul_open::detail::float_batch_query(batch_count, cfg, precision, &total, task_m_tile) != RK_NPU_OK)
@@ -1142,8 +1247,8 @@ bool prepare_common(rk_npu_iommu_domain* domain, int batch_count,
     }
 
     BuildMeta meta;
-    if (build_regcmd(*cfg, 0, 0, 0, 0, &p.regcmd, &p.task, &meta,
-                     batch_count, precision, task_m_tile) != RK_NPU_OK) {
+    if (build_regcmd(*cfg, gelu ? gelu->input : 0, 0, gelu ? gelu->output : 0, 0,
+                     &p.regcmd, &p.task, &meta, batch_count, precision, task_m_tile, gelu) != RK_NPU_OK) {
         release_prepared(p);
         return false;
     }
@@ -1160,6 +1265,13 @@ bool prepare_common(rk_npu_iommu_domain* domain, int batch_count,
         return false;
     }
     return true;
+}
+
+int submit_prepared(const F16Prepared& p) {
+    const uint32_t timeout = p.cfg.timeout_ms == 0 ? 6000 : p.cfg.timeout_ms;
+    return rknpu2_matmul_open::detail::do_submit_multicore(
+        p.ctx->fd, p.task_obj_addr, p.num_tasks, p.core_mask,
+        p.task_start, p.task_count, p.iommu_domain_id, timeout);
 }
 
 int run_common(rk_npu_ctx* ctx, F16Prepared& p,
@@ -1201,10 +1313,7 @@ int run_common(rk_npu_ctx* ctx, F16Prepared& p,
                                     (uint32_t)ew);
         }
     }
-    const uint32_t timeout = p.cfg.timeout_ms == 0 ? 6000 : p.cfg.timeout_ms;
-    return rknpu2_matmul_open::detail::do_submit_multicore(
-        ctx->fd, p.task_obj_addr, p.num_tasks, p.core_mask,
-        p.task_start, p.task_count, p.iommu_domain_id, timeout);
+    return submit_prepared(p);
 }
 
 } /* anonymous namespace */
@@ -1328,6 +1437,40 @@ int float_batch_run(rk_npu_ctx* ctx, FloatBatchPlan* plan,
     if (!plan) return RK_NPU_ERR_PARAM;
     return run_common(ctx, plan->p, input, weight, nullptr, output);
 }
+int float_gelu_query(const rk_npu_matmul_f16_config& cfg, rk_npu_matmul_sizes* out) {
+    return query_common(&cfg, FloatPrecision::F16, out, 0, Epilogue::BiasGeluTanh);
+}
+
+int float_gelu_prepare(rk_npu_iommu_domain* domain, const rk_npu_matmul_f16_config& cfg,
+    const rk_npu_mem& input, const rk_npu_mem& output, const rk_npu_mem& bias, FloatBatchPlan** out) {
+    *out = nullptr;
+    auto* plan = new (std::nothrow) FloatBatchPlan;
+    if (!plan) return RK_NPU_ERR_NOMEM;
+    const GeluBuffers buffers{input.dma_addr, output.dma_addr, bias.dma_addr};
+    try {
+        if (prepare_common(domain, 1, &cfg, plan->p, FloatPrecision::F16, 0, &buffers)) {
+            *out = plan;
+            return RK_NPU_OK;
+        }
+    } catch (const std::bad_alloc&) {
+        release_prepared(plan->p);
+    }
+    delete plan;
+    return RK_NPU_ERR_NOMEM;
+}
+
+int float_gelu_bind(FloatBatchPlan* plan, const rk_npu_mem& weight) {
+    auto& p = plan->p;
+    if (weight.size < p.weight_bytes) return RK_NPU_ERR_NOMEM;
+    for (int i = 0; i < p.num_tasks; ++i)
+        p.cmd[p.dcomp_idx[i]] = E(T_CNA, R_CNA_DCOMP_ADDR0, uint32_t(weight.dma_addr + p.weight_off[i]));
+    return RK_NPU_OK;
+}
+
+int float_gelu_submit(FloatBatchPlan* plan) {
+    return submit_prepared(plan->p);
+}
+
 void float_batch_free(FloatBatchPlan* plan) {
     if (!plan) return;
     release_prepared(plan->p);

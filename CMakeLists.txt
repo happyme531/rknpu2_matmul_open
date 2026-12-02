@@ -89,7 +89,6 @@ set(RK_NPU_SRCS
   src/rk_npu_attention_f16_pipeline.cpp # two-slot query-block CPU/NPU overlap
   src/rk_npu_mla_f16.cpp      # Ling tiny gated MLA: expanded / absorbed latent cache
   src/rk_npu_mm.cpp           # additive raw MM/BMM descriptor and FP16 executor
-  src/rk_npu_mm_gelu.cpp      # fused FP16 GEMM/bias/GELU
   src/rk_npu_mm_tune.cpp      # explicit FP16/BF16 complete-call tuning
   src/rk_npu_float_reduce.cpp # device-resident FP16 partial Add tree
   src/rk_npu_add_rmsnorm_f16.cpp)
@@ -112,7 +111,6 @@ set(RK_NPU_PUBLIC_HEADERS
   include/rk_npu_attention_f16.h
   include/rk_npu_mla_f16.h
   include/rk_npu_mm.h
-  include/rk_npu_mm_gelu.h
   include/rk_npu_mm_tune.h
   include/rk_npu_add_rmsnorm_f16.h)
 

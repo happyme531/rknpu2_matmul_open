@@ -25,5 +25,11 @@ int float_batch_prepare(rk_npu_iommu_domain* domain, int batch_count,
 int float_batch_run(rk_npu_ctx* ctx, FloatBatchPlan* plan,
     rk_npu_mem* input, rk_npu_mem* weight, rk_npu_mem* output);
 void float_batch_free(FloatBatchPlan* plan);
+
+int float_gelu_query(const rk_npu_matmul_f16_config&, rk_npu_matmul_sizes*);
+int float_gelu_prepare(rk_npu_iommu_domain*, const rk_npu_matmul_f16_config&,
+    const rk_npu_mem& input, const rk_npu_mem& output, const rk_npu_mem& bias, FloatBatchPlan**);
+int float_gelu_bind(FloatBatchPlan*, const rk_npu_mem& weight);
+int float_gelu_submit(FloatBatchPlan*);
 }
 #endif
