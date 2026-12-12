@@ -409,7 +409,7 @@ struct Weights {
         uint32_t bank_flags=RK_NPU_MEM_DATA_DEFAULT;
         if(device.ctx->iommu_enabled && device.ctx->driver_version>=908)
             bank_flags|=RK_NPU_MEM_IOMMU_LIMIT_IOVA_ALIGNMENT;
-        const int bank_experts=std::max<size_t>(1,(16u<<20)/(size_t(H)*N));
+        const int bank_experts=std::max<size_t>(1,(8u<<20)/(size_t(H)*N));
         if(w4) {
             // Bound individual IOVA allocations while keeping every expert resident.
             for(int first=0;first<w4_count;first+=bank_experts) {

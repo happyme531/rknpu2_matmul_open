@@ -10,11 +10,13 @@
 #include <thread>
 #include <vector>
 
+static thread_local uint64_t largest_allocation=0;
 static std::atomic<uint64_t> live_device_bytes{0},sync_calls{0},sync_bytes{0};
 extern "C" int __real_rk_npu_mem_alloc(rk_npu_iommu_domain*,uint64_t,uint32_t,rk_npu_mem*);
 extern "C" int __real_rk_npu_mem_free(rk_npu_ctx*,rk_npu_mem*);
 extern "C" int __real_rk_npu_mem_sync(rk_npu_ctx*,const rk_npu_mem*,rk_npu_sync_dir);
 extern "C" int __wrap_rk_npu_mem_alloc(rk_npu_iommu_domain* domain,uint64_t size,uint32_t flags,rk_npu_mem* out) {
+    largest_allocation=std::max(largest_allocation,size);
     const int rc=__real_rk_npu_mem_alloc(domain,size,flags,out);
     if(!rc)live_device_bytes+=out->size;
     return rc;
@@ -89,7 +91,9 @@ static void check_top16(rk_npu_iommu_domain* domain,rk_npu_moe_w8_config cfg,
     require(!rk_npu_moe_w8_workspace_create(domain,&cfg),"W8 accepted top-16");
     auto invalid=cfg;invalid.max_rows=129;
     require(!rk_npu_moe_quant_workspace_create(domain,&invalid),"oversize top-16 workspace");
+    largest_allocation=0;
     auto* weights=rk_npu_moe_quant_slots_create(domain,&cfg.weights);
+    require(largest_allocation>0 && largest_allocation<=(8u<<20),"oversize W4 expert allocation");
     require(weights,"create top-16 slots");
     std::vector<uint8_t> blob(rk_npu_moe_quant_expert_blob_bytes(source));
     for(int i=0;i<cfg.top_k;++i) {
