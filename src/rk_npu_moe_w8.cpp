@@ -300,9 +300,9 @@ static bool same(const rk_npu_moe_w8_weight_config& a,const rk_npu_moe_w8_weight
     return a.hidden==b.hidden && a.intermediate==b.intermediate &&
         a.routed_experts==b.routed_experts && a.shared_expert==b.shared_expert;
 }
-static bool valid(const rk_npu_moe_w8_config& c) {
+static bool valid(const rk_npu_moe_w8_config& c,int max_top=8) {
     return c.struct_size==sizeof(c) && valid(c.weights) && c.max_rows>=1 && c.max_rows<=256 &&
-        c.top_k>=1 && c.top_k<=std::min(c.weights.routed_experts,8) &&
+        c.top_k>=1 && c.top_k<=std::min(c.weights.routed_experts,max_top) &&
         c.npu_cores>=1 && c.npu_cores<=3 && c.cpu_threads>=1 && c.cpu_threads<=4 &&
         (c.native_input==0 || c.native_input==1) && c.timeout_ms>=1 && c.timeout_ms<=60000 &&
         (c.middle==RK_NPU_MOE_MIDDLE_CPU ||
@@ -380,7 +380,7 @@ static bool can_use_full_gate(int hidden) {
 }
 // W4 corrections are multiples of eight. Use the low bits of the last down
 // correction to tag the record without adding a page to its aligned stride.
-constexpr int32_t record_tag_mask=7, record_sliced=1, record_full_k=2;
+constexpr int32_t record_tag_mask=7, record_sliced=1, record_full_k=2, record_k1024=3;
 static bool valid_w4(const rk_npu_moe_w8_weight_config& c) {
     return valid(c) && c.hidden%64==0 && c.intermediate%64==0 &&
         c.hidden<=rknpu2_matmul_open::detail::I4_N_TILE_MAX;
@@ -459,8 +459,13 @@ struct Weights {
                 rknpu2_matmul_open::detail::I4WeightBound bound;
                 auto& gate_k_tile=gate_tiles[e];
                 const bool try_full=(certify_full_k || mode==Mode::RoutedW4SharedW8) && can_use_full_gate(H);
-                check(rknpu2_matmul_open::detail::bound_i4_weights(H,2*N,x.gate_up,
-                    try_full?H:gate_k_tile,bound,try_full?gate_k_tile:0));
+                using rknpu2_matmul_open::detail::bound_i4_weights;
+                if(try_full && H==2048)
+                    check(bound_i4_weights(H,2*N,x.gate_up,H,bound,{1024,gate_k_tile}));
+                else if(try_full)
+                    check(bound_i4_weights(H,2*N,x.gate_up,H,bound,{gate_k_tile}));
+                else
+                    check(bound_i4_weights(H,2*N,x.gate_up,gate_k_tile,bound));
                 gate_k_tile=bound.k_tile;
                 gcor[e].assign(2*N,0);
                 for(int row=0;row<H;++row)for(int col=0;col<2*N;++col)
@@ -608,16 +613,19 @@ struct Workspace {
         }
         jobs.clear();
         const int tile=w4?64:(native?84:128);
-        // Sliced experts occupy the same contiguous prefix in every extra K wave.
-        size_t sliced_offset=0,single_offset=0,gate_tasks=0;
-        if(w4 && gate_tile(mode,H)<H && (mixed_chain || can_use_full_gate(H)))
-            for(int e=0;e<int(groups.size());++e)
-                if(weights.gate_tiles[e]<H)single_offset+=groups[e].size();
+        // Pack longest partitions first. At H=2048 the K512 jobs occupy
+        // waves 0..3, K1024 jobs 0..1 and full-K jobs just wave 0.
+        size_t multi_end=0,pair_end=0,single_end=0,gate_tasks=0;
+        if(w4 && gate_tile(mode,H)<H)
+            for(int e=0;e<int(groups.size());++e) {
+                if(weights.gate_tiles[e]*2<H)pair_end+=groups[e].size();
+                if(weights.gate_tiles[e]<H)single_end+=groups[e].size();
+            }
         for(int e=0;e<int(groups.size());++e) {
             const auto& group=groups[e];
             if(group.empty())continue;
             const int waves=ceil_div(H,weights.gate_tiles[e]);
-            auto& offset=waves>1?sliced_offset:single_offset;
+            auto& offset=waves>2?multi_end:(waves==2?pair_end:single_end);
             const bool i4=expert_is_w4(mode,e,R);
             for(size_t first=0;first<group.size();first+=tile) {
                 Job j{};j.expert=e;j.rows=int(std::min<size_t>(tile,group.size()-first));j.offset=int(offset);
@@ -628,8 +636,7 @@ struct Workspace {
                 if(i4)gate_tasks+=waves;
             }
         }
-        const size_t sliced_assignments=sliced_offset;
-        const size_t assignments=std::max(sliced_offset,single_offset);
+        const size_t assignments=single_end;
         if(!assignments) {
             t.schedule_us=us(at);at=Clock::now();
             std::fill_n(output,size_t(rows)*H,0.f);
@@ -744,10 +751,11 @@ struct Workspace {
             middle_gate.sync(assignments*N*4,RK_NPU_SYNC_FROM_DEVICE);middle_up.sync(assignments*N*4,RK_NPU_SYNC_FROM_DEVICE);
         } else {
             gate_c.sync(assignments*2*N*4,RK_NPU_SYNC_FROM_DEVICE);
-            if(sliced_assignments) {
-                const int waves=ceil_div(H,gate_tile(mode,H));
+            if(pair_end) {
+                const int waves=multi_end?ceil_div(H,gate_tile(mode,H)):2;
                 for(int wave=1;wave<waves;++wave) {
-                    auto active=gate_c.view(size_t(wave)*gate_wave_stride,sliced_assignments*2*N*4);
+                    const size_t active_rows=wave==1?pair_end:multi_end;
+                    auto active=gate_c.view(size_t(wave)*gate_wave_stride,active_rows*2*N*4);
                     check(rk_npu_mem_sync(device.ctx,&active,RK_NPU_SYNC_FROM_DEVICE));
                 }
             }
@@ -788,8 +796,14 @@ struct Workspace {
         t.down_us=us(at);at=Clock::now();down_c.sync(assignments*H*4,RK_NPU_SYNC_FROM_DEVICE);
         t.sync_us+=us(at);at=Clock::now();
         workers(threads,[&](int worker){
-            const int first=rows*worker/threads,last=rows*(worker+1)/threads;
-            for(int t0=first;t0<last;t0+=4)for(int n0=0;n0<H;n0+=64)
+            // For short top-16 decode, distribute disjoint channel tiles
+            // instead of leaving most workers idle. Keep rank order intact.
+            const bool by_channel=top>8 && rows<threads;
+            const int first=by_channel?0:rows*worker/threads;
+            const int last=by_channel?rows:rows*(worker+1)/threads;
+            const int begin_col=by_channel?(H/64*worker/threads)*64:0;
+            const int end_col=by_channel?(H/64*(worker+1)/threads)*64:H;
+            for(int t0=first;t0<last;t0+=4)for(int n0=begin_col;n0<end_col;n0+=64)
             for(int token=t0;token<std::min(last,t0+4);++token)for(int n=n0;n<std::min(H,n0+64);n+=4) {
 #if defined(__aarch64__)
                 auto sum=vdupq_n_f32(0);
@@ -907,7 +921,10 @@ extern "C" rk_npu_moe_w8_weights* rk_npu_moe_quant_weights_create_full_k(rk_npu_
 }
 extern "C" rk_npu_moe_w8_workspace* rk_npu_moe_quant_workspace_create(rk_npu_iommu_domain* domain,
     const rk_npu_moe_w8_config* c) {
-    if(!domain || !c || !rknpu2_matmul_open::moe::valid(*c) || !rknpu2_matmul_open::moe::valid_w4(c->weights) ||
+    // Bound the gather list and partial buffers to the existing 256 x 8
+    // envelope. Every token keeps its entire rank-ordered reduction.
+    if(!domain || !c || !rknpu2_matmul_open::moe::valid(*c,16) || !rknpu2_matmul_open::moe::valid_w4(c->weights) ||
+        (c->top_k>8 && (c->weights.shared_expert || c->max_rows>128)) ||
         c->middle!=RK_NPU_MOE_MIDDLE_CPU || c->native_input)return nullptr;
     try{return new rk_npu_moe_w8_workspace(domain,*c,rknpu2_matmul_open::moe::Mode::W4);}catch(...){return nullptr;}
 }
@@ -940,7 +957,9 @@ extern "C" int rk_npu_moe_quant_export_expert(const rk_npu_moe_w8_weights* w,int
     put(w->gs[e].data(),w->gs[e].size()*4);put(w->ds[e].data(),w->ds[e].size()*4);
     put(w->gcor[e].data(),w->gcor[e].size()*4);
     put(w->dcor[e].data(),w->dcor[e].size()*4);
-    const int32_t tag=w->gate_tiles[e]>gate_tile(w->mode,w->config.hidden)?record_full_k:record_sliced;
+    const int tile=w->gate_tiles[e],hidden=w->config.hidden;
+    const int32_t tag=tile==gate_tile(w->mode,hidden)?record_sliced:
+                      tile==hidden?record_full_k:record_k1024;
     const int32_t tagged=w->dcor[e].back()|tag;
     std::memcpy(p-sizeof(tagged),&tagged,sizeof(tagged));
     return RK_NPU_OK;
@@ -963,10 +982,13 @@ extern "C" int rk_npu_moe_quant_import_expert_timed(rk_npu_moe_w8_weights* w,int
         std::memcpy(&tagged,p+need-sizeof(tagged),sizeof(tagged));
         const int32_t tag=tagged&record_tag_mask;
         const int hidden=w->config.hidden;
-        if(tag!=record_sliced && !(tag==record_full_k && can_use_full_gate(hidden)))return RK_NPU_ERR_PARAM;
+        int tile=gate_tile(w->mode,hidden);
+        if(tag==record_full_k && can_use_full_gate(hidden))tile=hidden;
+        else if(tag==record_k1024 && hidden==2048)tile=1024;
+        else if(tag!=record_sliced)return RK_NPU_ERR_PARAM;
         auto get=[&](void* dst,size_t n){std::memcpy(dst,p,n);p+=n;};
         get(w->gw[e].vaddr,w->gw[e].size);get(w->dw[e].vaddr,w->dw[e].size);
-        w->gate_tiles[e]=tag==record_full_k?hidden:gate_tile(w->mode,hidden);
+        w->gate_tiles[e]=tile;
         get(w->gs[e].data(),w->gs[e].size()*4);get(w->ds[e].data(),w->ds[e].size()*4);
         get(w->gcor[e].data(),w->gcor[e].size()*4);
         get(w->dcor[e].data(),w->dcor[e].size()*4);

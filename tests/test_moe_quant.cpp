@@ -40,9 +40,8 @@ static float quantize(const std::vector<float>& x,std::vector<int8_t>& q) {
 
 static void check_zero_routes(rk_npu_iommu_domain* domain,
         const rk_npu_moe_w8_config& config,rk_npu_moe_w8_weights* weights,
-        rk_npu_moe_w8_workspace* work) {
+        rk_npu_moe_w8_workspace* work,int rows=5) {
     const int H=config.weights.hidden,K=config.top_k,E=config.weights.routed_experts;
-    const int rows=5;
     auto single=config;single.top_k=1;
     auto* reference=rk_npu_moe_quant_workspace_create(domain,&single);
     require(reference,"create zero-route reference workspace");
@@ -56,7 +55,7 @@ static void check_zero_routes(rk_npu_iommu_domain* domain,
     uint64_t dense_sync_bytes=0;
     for(int mode:{0,1,2,0}) {
         for(int r=0;r<rows;++r)for(int k=0;k<K;++k)
-            routes[r*K+k]=mode==2 || (mode==1 && (r+k)%2) ? 0.f : .25f;
+            routes[r*K+k]=mode==2 || (mode==1 && (r+k)%2) ? 0.f : float(k+1)/137.f;
         rk_npu_moe_w8_timings timing{};
         const uint64_t calls_before=sync_calls,bytes_before=sync_bytes;
         require(!rk_npu_moe_w8_run_f32(work,weights,rows,input.data(),ids.data(),routes.data(),output.data(),&timing),"run zero routes");
@@ -79,6 +78,34 @@ static void check_zero_routes(rk_npu_iommu_domain* domain,
             static_cast<unsigned long long>(synced));
     }
     rk_npu_moe_w8_workspace_free(reference);
+}
+
+// Compare one rank-ordered top-16 reduction with 16 independent top-1
+// dispatches over a mix of all three certified gate layouts.
+static void check_top16(rk_npu_iommu_domain* domain,rk_npu_moe_w8_config cfg,
+                        rk_npu_moe_w8_weights* source) {
+    const int records=cfg.weights.routed_experts;
+    cfg.weights.routed_experts=cfg.top_k=16;
+    require(!rk_npu_moe_w8_workspace_create(domain,&cfg),"W8 accepted top-16");
+    auto invalid=cfg;invalid.max_rows=129;
+    require(!rk_npu_moe_quant_workspace_create(domain,&invalid),"oversize top-16 workspace");
+    auto* weights=rk_npu_moe_quant_slots_create(domain,&cfg.weights);
+    require(weights,"create top-16 slots");
+    std::vector<uint8_t> blob(rk_npu_moe_quant_expert_blob_bytes(source));
+    for(int i=0;i<cfg.top_k;++i) {
+        require(!rk_npu_moe_quant_export_expert(source,i%records,blob.data(),blob.size()),"export top-16");
+        require(!rk_npu_moe_quant_import_expert(weights,i,blob.data(),blob.size()),"import top-16");
+    }
+    for(int cores:{1,2,3}) {
+        cfg.npu_cores=cores;
+        auto* work=rk_npu_moe_quant_workspace_create(domain,&cfg);
+        require(work,"create top-16 workspace");
+        check_zero_routes(domain,cfg,weights,work,cores==1?64:128);
+        check_zero_routes(domain,cfg,weights,work,cores==3?1:4);
+        rk_npu_moe_w8_workspace_free(work);
+    }
+    rk_npu_moe_w8_weights_free(weights);
+    std::puts("Top-16 rank-ordered W4 checks passed");
 }
 
 static void check_staged_slots(rk_npu_iommu_domain* domain,
@@ -189,8 +216,11 @@ int main() try {
     for(int e=0;e<E;++e) {
         gate[e].resize(H*2*F);down[e].resize(F*H);gs[e].resize(2*F);ds[e].resize(H);
         for(size_t i=0;i<gate[e].size();++i)gate[e][i]=int8_t(int((i*7+i/23+e*5)%15)-7);
-        // Expert zero also fits full K in the resident mixed bank.
+        // Force the three certified layouts. The first channel of experts
+        // one and two rules out K2048 and K1024, respectively.
         if(e==0)for(auto& code:gate[e])code/=4;
+        if(e==1)for(auto& code:gate[e])code/=2;
+        if(e!=0)for(int k=0;k<H;++k)gate[e][k*2*F]=e==1?-3:6;
         for(size_t i=0;i<down[e].size();++i)down[e][i]=int8_t(int((i*3+i/11+e*7)%15)-7);
         for(int i=0;i<2*F;++i)gs[e][i]=.001f*float(i%13+1);
         for(int i=0;i<H;++i)ds[e][i]=.001f*float(i%7+1);
@@ -239,6 +269,10 @@ int main() try {
     const size_t bytes=rk_npu_moe_quant_expert_blob_bytes(weights);
     const size_t stride=(bytes+4095)/4096*4096;
     std::vector<uint8_t> blob(stride),roundtrip(stride);
+    auto* packed=rk_npu_moe_quant_weights_create_full_k(domain,&cfg.weights,experts.data());
+    require(packed,"prepare certified W4 records");
+    check_top16(domain,cfg,packed);
+    constexpr unsigned gate_waves[E]={1,2,4};
     for(int expert:{0,2,1,0}) {
         const int physical=(expert+1)%E;
         require(rk_npu_moe_quant_export_expert(weights,expert,blob.data(),blob.size())==0,"export packed expert");
@@ -253,6 +287,13 @@ int main() try {
         require(rk_npu_moe_w8_run_f32(work,weights,rows,input.data(),source_ids.data(),source_routes.data(),expected.data(),nullptr)==0,"run resident expert");
         require(rk_npu_moe_w8_run_f32(slot_work,slots,rows,input.data(),slot_ids.data(),slot_routes.data(),actual.data(),nullptr)==0,"run replaced slot");
         require(actual==expected,"slot replacement changed expert arithmetic");
+        rk_npu_moe_w8_timings timing{};
+        const auto bytes_before=sync_bytes.load();
+        require(!rk_npu_moe_w8_run_f32(work,packed,rows,input.data(),source_ids.data(),source_routes.data(),actual.data(),&timing),"run certified gate");
+        require(actual==expected,"certified gate output differs from K512");
+        require(timing.gemm_tasks==gate_waves[expert]+1,"unexpected certified gate partition");
+        const auto expected_bytes=uint64_t(rows)*(H+gate_waves[expert]*2*F*4+F+H*4);
+        require(sync_bytes-bytes_before==expected_bytes,"certified gate synced inactive partials");
     }
     {
         const int rows=5;std::vector<float> input(rows*H),actual(rows*H),expected(rows*H);
@@ -266,8 +307,6 @@ int main() try {
         std::printf("W4 slot permutation checks passed\n");
     }
     require(rk_npu_moe_quant_import_expert(slots,0,blob.data(),bytes-1)==RK_NPU_ERR_PARAM,"reject short packed record");
-    auto* packed=rk_npu_moe_quant_weights_create_full_k(domain,&cfg.weights,experts.data());
-    require(packed,"prepare certified W4 records");
     check_staged_slots(domain,cfg,packed,work);
     // Certified W4 records can also be bound to a shared W8 expert.
     // Compare imports/permutations with independently packed mixed weights.
@@ -304,32 +343,30 @@ int main() try {
             }
             std::vector<float> input(rows*H),actual(rows*H),expected(rows*H),routes(rows*K);
             std::vector<int32_t> ids(rows*K),physical(rows*K);
-            uint64_t routed=0,sliced=0;
+            uint64_t routed=0,extra_partials=0;
             for(size_t i=0;i<input.size();++i)input[i]=std::sin(float(i%97)*.13f)*.3f;
             for(int r=0;r<rows;++r)for(int k=0;k<K;++k) {
                 // Include duplicate routes and non-unit sums; shared stays coefficient 1.
                 ids[r*K+k]=(r+(r%2?k:0))%E;
                 physical[r*K+k]=(ids[r*K+k]+rotation)%E;
-                routes[r*K+k]=(r%3==2 || (r%3==1 && k))?0.f:k?.375f:.875f;
+                routes[r*K+k]=(r%6==2 || (r%6==1 && k))?0.f:k?.375f:.875f;
                 if(routes[r*K+k]!=0.f) {
                     ++routed;
-                    if(ids[r*K+k]!=0)++sliced;
+                    extra_partials+=gate_waves[ids[r*K+k]]-1;
                 }
             }
             const uint64_t assignments=rows+routed; // Shared contributes one assignment per row.
             const uint64_t io_bytes=uint64_t(2*rows+(rows==1))*H+assignments*(F+H*4);
-            const auto expected_sync=[&](uint64_t split) {
-                return io_bytes+(assignments+(H/512-1)*split)*2*F*4;
-            };
+            const uint64_t expected_sync=io_bytes+(assignments+extra_partials)*2*F*4;
             rk_npu_moe_w8_timings resident_timing{},slot_timing{};
             auto bytes_before=sync_bytes.load();
             const int rc=rk_npu_moe_w8_run_f32(mixed_work,mixed,rows,input.data(),ids.data(),routes.data(),expected.data(),&resident_timing);
             if(rc)std::fprintf(stderr,"mixed resident cores=%d rows=%d rc=%d\n",cores,rows,rc);
             require(!rc,"run independently packed mixed weights");
-            require(sync_bytes-bytes_before==expected_sync(sliced),"resident mixed gate synced inactive partials");
+            require(sync_bytes-bytes_before==expected_sync,"resident mixed gate synced inactive partials");
             bytes_before=sync_bytes.load();
             require(!rk_npu_moe_w8_run_f32(mixed_work,mixed_slots,rows,input.data(),physical.data(),routes.data(),actual.data(),&slot_timing),"run mixed slots");
-            require(sync_bytes-bytes_before==expected_sync(sliced),"imported gate synced more partials than resident gate");
+            require(sync_bytes-bytes_before==expected_sync,"imported gate synced more partials than resident gate");
             require(actual==expected,"mixed slot replacement changed routed/shared output");
             require(slot_timing.gemm_tasks==resident_timing.gemm_tasks,"import changed mixed GEMM task count");
             require(std::all_of(actual.begin(),actual.end(),[](float v){return std::isfinite(v);}),"nonfinite mixed zero-route output");

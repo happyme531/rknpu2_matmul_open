@@ -36,7 +36,8 @@ typedef struct rk_npu_moe_w8_config {
     uint32_t struct_size;
     rk_npu_moe_w8_weight_config weights;
     int max_rows;      /* 1..256; each run may use any smaller positive count */
-    int top_k;         /* 1..min(routed_experts,8) */
+    int top_k;         /* 1..min(routed_experts,8); up to 16 for all-W4
+                          without a shared expert and max_rows <= 128 */
     int npu_cores;     /* 1/2/3, physical cores 0..npu_cores-1 */
     int cpu_threads;   /* 1..4; caller/OpenMP controls CPU affinity */
     int native_input;  /* 0 normal-A, 1 native K16/M16 */
@@ -87,15 +88,16 @@ void rk_npu_moe_w8_workspace_free(rk_npu_moe_w8_workspace* workspace);
  * CPU middle and normal input are required. */
 rk_npu_moe_w8_weights* rk_npu_moe_quant_weights_create(rk_npu_iommu_domain* domain,
     const rk_npu_moe_w8_weight_config* config, const rk_npu_moe_w8_expert* experts);
-/* Same W4 geometry, with full-K gate/up certification during packing. */
+/* Same W4 geometry. Packing certifies full K for gate/up where possible,
+ * then K1024 for hidden=2048, with certified K<=512 as the fallback. */
 rk_npu_moe_w8_weights* rk_npu_moe_quant_weights_create_full_k(rk_npu_iommu_domain* domain,
     const rk_npu_moe_w8_weight_config* config, const rk_npu_moe_w8_expert* experts);
 rk_npu_moe_w8_workspace* rk_npu_moe_quant_workspace_create(rk_npu_iommu_domain* domain,
     const rk_npu_moe_w8_config* config);
 
 /* Routed W4 plus optional shared W8, jointly scheduled on the active cores.
- * Routed gate/up supports full K when the native geometry and INT16
- * weight bounds permit it, or certified K<=512 partials. Shared W8 uses full K.
+ * Routed gate/up uses the same INT16 bounds and partition choices as
+ * rk_npu_moe_quant_weights_create_full_k. Shared W8 uses full K.
  * The W4 geometry, CPU-middle and normal-input requirements above apply.
  * Shared and routed experts must have the same intermediate width.
  * Existing run/free/timing functions accept these mixed handles. */
@@ -116,8 +118,8 @@ rk_npu_moe_w8_weights* rk_npu_moe_w4_slots_create(rk_npu_iommu_domain* domain,
  * Every slot must be imported
  * before it is selected. Import only between blocking runs using that bank.
  * Packed records are trusted native cache data produced by the matching exporter.
- * Each record stores gate/up in its execution layout and tags it as full K
- * or sliced. Import copies that layout directly into the slot.
+ * Each record tags its gate/up execution layout (full K, K1024 for H2048,
+ * or K<=512). Import copies that layout directly into the slot.
  * Larger buffers are allowed so a file store can page-align its record stride.
  * The caller owns logical expert -> physical slot mapping and slot lifetimes. */
 rk_npu_moe_w8_weights* rk_npu_moe_quant_slots_create(rk_npu_iommu_domain* domain,

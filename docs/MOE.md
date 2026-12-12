@@ -87,7 +87,9 @@ rounding, FP32 scale vectors, other host containers and thread stacks.
 - `test_moe_w8` checks independent integer/float references, A/B/A weight
   rebinding, batch transitions, duplicates, zero input, nearest-even input,
   invalid arguments, domain mismatch, and fewer jobs than requested cores.
-- `test_moe_quant` imports certified W4 cache records into mixed slot banks,
+- `test_moe_quant` checks K2048, K1024 and K512 gate/up against a K512
+  reference, including task counts and synchronized bytes. It imports
+  certified W4 cache records into mixed slot banks,
   rotates routed slots and compares with independently packed mixed weights at
   M1/5/128 and 1/2/3 NPU cores. It checks that the shared W8 entry
   cannot be exported or overwritten as a routed slot. Batch results also match
@@ -109,15 +111,24 @@ entries keep routed weights in packed INT4 and the shared expert in INT8.
 They reuse the same run/free functions with compatible mixed handles and
 require H/I multiples of64, H<=8128, normal input and CPU middle.
 
-Native expert record v3 stores gate/up in its certified execution layout,
-either full K or K slices of at most 512. The low bits of the last down
-correction tag the layout and are masked out on import. Record sizes and
-page strides match v2. Rebuild v2 expert caches with the v3 writer before
-importing them.
+Native expert record v3 stores gate/up in its certified execution layout.
+The low three bits of the last down correction identify K<=512 (1), full K
+(2), or K1024 for H2048 (3). Import removes the tag from the correction.
+Record sizes and page strides match v2. Rebuild v2 caches before import.
+Existing v3 records retain their original layout. Repack H2048 weights to
+enable K1024. Older readers reject the new tag.
 
-Each resident routed expert uses one gate/up K tile when H fits the native
-limit and its weights certify the full INT16 partial. Otherwise it uses
-certified K<=512 partials.
+An all-W4 `rk_npu_moe_quant_workspace_create` without a shared expert
+supports up to 16 routes per token at `max_rows <= 128`. Larger prompts
+can be split by row. Every row reduces all routed outputs in rank order.
+For top-k above 8 and fewer rows than CPU threads, workers split the
+output channels in groups of 64 and reduce all ranks of their channels.
+
+The mixed bank and `rk_npu_moe_quant_weights_create_full_k` use one gate/up
+tile when H fits the native limit and the weights certify the full INT16
+partial. At H2048, the next candidate uses two K1024 tiles. Both halves
+must pass the bounds check for every output channel. The fallback uses
+certified K<=512 partials. Each extra wave synchronizes only its active rows.
 Shared gate/up and Down split N across the active
 cores and join the mixed command chains. Input quantization and CPU middle
 use the MoE nearest-even rule for both expert types. Shared and routed widths
