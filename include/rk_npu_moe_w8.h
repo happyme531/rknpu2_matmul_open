@@ -36,8 +36,8 @@ typedef struct rk_npu_moe_w8_config {
     uint32_t struct_size;
     rk_npu_moe_w8_weight_config weights;
     int max_rows;      /* 1..256; each run may use any smaller positive count */
-    int top_k;         /* 1..min(routed_experts,8); up to 16 for all-W4
-                          without a shared expert and max_rows <= 128 */
+    int top_k;         /* 1..routed_experts for all-W4 without a shared expert,
+                          otherwise 1..min(routed_experts,8) */
     int npu_cores;     /* 1/2/3, physical cores 0..npu_cores-1 */
     int cpu_threads;   /* 1..4; caller/OpenMP controls CPU affinity */
     int native_input;  /* 0 normal-A, 1 native K16/M16 */
@@ -81,6 +81,11 @@ rk_npu_moe_w8_workspace* rk_npu_moe_w8_workspace_create(rk_npu_iommu_domain* dom
     const rk_npu_moe_w8_config* config);
 void rk_npu_moe_w8_workspace_free(rk_npu_moe_w8_workspace* workspace);
 
+/* Validate an all-W4 expert geometry without a device. On success,
+ * packing_revision (optional) identifies the adaptive gate packing policy
+ * for new expert stores, independent of RK_NPU_MOE_QUANT_BLOB_VERSION. */
+int rk_npu_moe_quant_query(int hidden, int intermediate, uint32_t* packing_revision);
+
 /* Certified K-sliced W4 gate/up and W4 down.
  * Handles use the existing run/free/byte-query functions.
  * Hidden/intermediate must be multiples of 64; hidden is at most 8128
@@ -88,8 +93,8 @@ void rk_npu_moe_w8_workspace_free(rk_npu_moe_w8_workspace* workspace);
  * CPU middle and normal input are required. */
 rk_npu_moe_w8_weights* rk_npu_moe_quant_weights_create(rk_npu_iommu_domain* domain,
     const rk_npu_moe_w8_weight_config* config, const rk_npu_moe_w8_expert* experts);
-/* Same W4 geometry. Packing certifies full K for gate/up where possible,
- * then K1024 for hidden=2048, with certified K<=512 as the fallback. */
+/* Same W4 geometry. Try the fewest native K partitions, then twice
+ * as many, with certified K<=512 as the fallback. */
 rk_npu_moe_w8_weights* rk_npu_moe_quant_weights_create_full_k(rk_npu_iommu_domain* domain,
     const rk_npu_moe_w8_weight_config* config, const rk_npu_moe_w8_expert* experts);
 rk_npu_moe_w8_workspace* rk_npu_moe_quant_workspace_create(rk_npu_iommu_domain* domain,
@@ -118,8 +123,8 @@ rk_npu_moe_w8_weights* rk_npu_moe_w4_slots_create(rk_npu_iommu_domain* domain,
  * Every slot must be imported
  * before it is selected. Import only between blocking runs using that bank.
  * Packed records are trusted native cache data produced by the matching exporter.
- * Each record tags its gate/up execution layout (full K, K1024 for H2048,
- * or K<=512). Import copies that layout directly into the slot.
+ * Each record tags its certified gate/up partition. Import resolves the
+ * tile from the tag and hidden width, without inspecting packed codes.
  * Larger buffers are allowed so a file store can page-align its record stride.
  * The caller owns logical expert -> physical slot mapping and slot lifetimes. */
 rk_npu_moe_w8_weights* rk_npu_moe_quant_slots_create(rk_npu_iommu_domain* domain,
@@ -154,6 +159,8 @@ uint64_t rk_npu_moe_w8_workspace_device_bytes(const rk_npu_moe_w8_workspace* wor
  * coefficients are finite and nonnegative; duplicates are allowed and summed
  * in slot order. Zero coefficients omit the routed assignment before gathering
  * or building GEMMs. The optional shared expert is appended with coefficient 1.
+ * The all-W4 runner tiles logical rows and ranks internally. Rank windows
+ * continue the same FP32 accumulation in slot order.
  * No implicit top-k normalization. Output is compact FP32 [rows,hidden].
  *
  * Quantized input: compact INT8 [rows,hidden], one positive finite FP32 scale

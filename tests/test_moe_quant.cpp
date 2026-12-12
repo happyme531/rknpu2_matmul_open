@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -55,9 +56,13 @@ static void check_zero_routes(rk_npu_iommu_domain* domain,
     // Reuse the same workspace through dense, partial, empty, then dense calls.
     // This catches stale/null output rows, as well as compute-and-multiply-zero.
     uint64_t dense_sync_bytes=0;
-    for(int mode:{0,1,2,0}) {
+    for(int mode:{0,1,2,3,4,5,0}) {
+        if(mode>=3 && K<=16)continue;
+        if(mode==5 && K<=32)continue;
         for(int r=0;r<rows;++r)for(int k=0;k<K;++k)
-            routes[r*K+k]=mode==2 || (mode==1 && (r+k)%2) ? 0.f : float(k+1)/137.f;
+            routes[r*K+k]=mode==2 || (mode==1 && (r+k)%2) ||
+                (mode==3 && k>=16) || (mode==4 && k<16) ||
+                (mode==5 && k>=16 && k<32) ? 0.f : float(k+1)/137.f;
         rk_npu_moe_w8_timings timing{};
         const uint64_t calls_before=sync_calls,bytes_before=sync_bytes;
         require(!rk_npu_moe_w8_run_f32(work,weights,rows,input.data(),ids.data(),routes.data(),output.data(),&timing),"run zero routes");
@@ -75,41 +80,94 @@ static void check_zero_routes(rk_npu_iommu_domain* domain,
             for(int r=0;r<rows;++r)if(routes[r*K+k]!=0)for(int n=0;n<H;++n)
                 expected[r*H+n]=std::fma(part[r*H+n],routes[r*K+k],expected[r*H+n]);
         }
-        require(output==expected,"zero-route omission changed retained arithmetic");
+        require(!std::memcmp(output.data(),expected.data(),expected.size()*sizeof(float)),
+                "rank-ordered output differs from independent routes");
         std::printf("Zero-route mode=%d gather=%u gemm=%u sync_bytes=%llu passed\n",mode,timing.gather_tasks,timing.gemm_tasks,
             static_cast<unsigned long long>(synced));
     }
     rk_npu_moe_w8_workspace_free(reference);
 }
 
-// Compare one rank-ordered top-16 reduction with 16 independent top-1
-// dispatches over a mix of all three certified gate layouts.
-static void check_top16(rk_npu_iommu_domain* domain,rk_npu_moe_w8_config cfg,
-                        rk_npu_moe_w8_weights* source) {
+static void check_tiled_inputs(const rk_npu_moe_w8_config& cfg,rk_npu_moe_w8_weights* weights,
+                               rk_npu_moe_w8_workspace* work) {
+    const int H=cfg.weights.hidden,K=cfg.top_k,F=cfg.weights.intermediate;
+    constexpr int rows=129;
+    std::vector<float> input(rows*H),a(rows*H),b(rows*H),scales(rows),routes(rows*K,1.f);
+    std::vector<int8_t> codes(rows*H);
+    std::vector<int32_t> ids(rows*K);
+    for(int r=0;r<rows;++r) {
+        scales[r]=float(1<<(r%3))/256.f;
+        for(int c=0;c<H;++c) {
+            codes[r*H+c]=c==0?127:int8_t((c+r)%255-127);
+            input[r*H+c]=float(codes[r*H+c])*scales[r];
+        }
+        for(int k=0;k<K;++k)ids[r*K+k]=k;
+    }
+    const auto calls=sync_calls.load();
+    const float last=input.back();
+    input.back()=std::numeric_limits<float>::quiet_NaN();
+    require(rk_npu_moe_w8_run_f32(work,weights,rows,input.data(),ids.data(),routes.data(),a.data(),nullptr)
+            ==RK_NPU_ERR_PARAM,"NaN in last row");
+    input.back()=last;
+    const float scale=scales.back();scales.back()=0;
+    require(rk_npu_moe_w8_run_quantized(work,weights,rows,codes.data(),scales.data(),ids.data(),
+            routes.data(),b.data(),nullptr)==RK_NPU_ERR_PARAM,"bad scale in last row");
+    require(sync_calls==calls,"invalid tail reached device sync");
+    scales.back()=scale;
+    require(!rk_npu_moe_w8_run_f32(work,weights,rows,input.data(),ids.data(),routes.data(),a.data(),nullptr),"tiled FP32");
+    require(!rk_npu_moe_w8_run_quantized(work,weights,rows,codes.data(),scales.data(),ids.data(),
+            routes.data(),b.data(),nullptr),"tiled A8");
+    require(!std::memcmp(a.data(),b.data(),a.size()*sizeof(float)),"tiled A8 input diverged");
+
+    // A single four-row tile with three rank windows synchronizes its
+    // high/low input once. The imported slots alternate 1, 2 and 4 waves.
+    const auto before=sync_bytes.load();
+    require(!rk_npu_moe_w8_run_f32(work,weights,4,input.data(),ids.data(),routes.data(),a.data(),nullptr),"wide sync check");
+    size_t waves=0;
+    for(int k=0;k<K;++k)waves+=1u<<(k%3);
+    const size_t expected=4*(H+waves*2*F*4+K*(F+H*4));
+    require(sync_bytes-before==expected,"rank windows resynchronized the same input");
+}
+
+// Independent top-1 dispatches form the arithmetic reference across
+// physical row tiles, rank windows and a mix of all three K partitions.
+static void check_wide_routes(rk_npu_iommu_domain* domain,rk_npu_moe_w8_config cfg,
+                              rk_npu_moe_w8_weights* source) {
     const int records=cfg.weights.routed_experts;
-    cfg.weights.routed_experts=cfg.top_k=16;
+    cfg.weights.routed_experts=33;
+    cfg.top_k=16;
     require(!rk_npu_moe_w8_workspace_create(domain,&cfg),"W8 accepted top-16");
-    auto invalid=cfg;invalid.max_rows=129;
-    require(!rk_npu_moe_quant_workspace_create(domain,&invalid),"oversize top-16 workspace");
+    auto* routed=rk_npu_moe_w4_workspace_create(domain,&cfg);
+    require(routed,"routed W4 without shared expert rejected top-16");
+    rk_npu_moe_w8_workspace_free(routed);
+    auto invalid=cfg;invalid.max_rows=257;
+    require(!rk_npu_moe_quant_workspace_create(domain,&invalid),"oversize workspace");
+    invalid=cfg;invalid.weights.shared_expert=1;
+    require(!rk_npu_moe_quant_workspace_create(domain,&invalid),"shared W4 accepted top-16");
+    require(!rk_npu_moe_w4_workspace_create(domain,&invalid),"shared W8 accepted top-16");
     largest_allocation=0;
     auto* weights=rk_npu_moe_quant_slots_create(domain,&cfg.weights);
     require(largest_allocation>0 && largest_allocation<=(8u<<20),"oversize W4 expert allocation");
-    require(weights,"create top-16 slots");
+    require(weights,"create wide slots");
     std::vector<uint8_t> blob(rk_npu_moe_quant_expert_blob_bytes(source));
-    for(int i=0;i<cfg.top_k;++i) {
-        require(!rk_npu_moe_quant_export_expert(source,i%records,blob.data(),blob.size()),"export top-16");
-        require(!rk_npu_moe_quant_import_expert(weights,i,blob.data(),blob.size()),"import top-16");
+    for(int i=0;i<cfg.weights.routed_experts;++i) {
+        require(!rk_npu_moe_quant_export_expert(source,i%records,blob.data(),blob.size()),"export slot");
+        require(!rk_npu_moe_quant_import_expert(weights,i,blob.data(),blob.size()),"import slot");
     }
-    for(int cores:{1,2,3}) {
-        cfg.npu_cores=cores;
+    struct Case { int cores, top, rows; };
+    for(auto test:{Case{1,16,65},Case{2,16,128},Case{3,16,256},Case{3,17,129},Case{1,32,5},Case{3,33,5}}) {
+        cfg.npu_cores=test.cores;cfg.top_k=test.top;cfg.max_rows=256;
         auto* work=rk_npu_moe_quant_workspace_create(domain,&cfg);
-        require(work,"create top-16 workspace");
-        check_zero_routes(domain,cfg,weights,work,cores==1?64:128);
-        check_zero_routes(domain,cfg,weights,work,cores==3?1:4);
+        require(work,"create wide workspace");
+        std::printf("W4 cores=%d top=%d rows=%d workspace=%llu\n",test.cores,test.top,test.rows,
+                    (unsigned long long)rk_npu_moe_w8_workspace_device_bytes(work));
+        check_zero_routes(domain,cfg,weights,work,test.rows);
+        check_zero_routes(domain,cfg,weights,work,test.cores==3?1:4);
+        if(test.top==33)check_tiled_inputs(cfg,weights,work);
         rk_npu_moe_w8_workspace_free(work);
     }
     rk_npu_moe_w8_weights_free(weights);
-    std::puts("Top-16 rank-ordered W4 checks passed");
+    std::puts("Wide rank-ordered W4 checks passed");
 }
 
 static void check_staged_slots(rk_npu_iommu_domain* domain,
@@ -210,10 +268,45 @@ static void check_staged_slots(rk_npu_iommu_domain* domain,
     std::printf("Staged slot checks passed: 2048 imports, %zu concurrent exchanges\n",swaps);
 }
 
+static void check_partitions(rk_npu_iommu_domain* domain) {
+    uint32_t revision=0;
+    require(rk_npu_moe_quant_query(1025,64,nullptr)==RK_NPU_ERR_PARAM,"reject invalid geometry");
+    require(!rk_npu_moe_quant_query(1024,64,&revision) && revision==1,"conservative cache policy");
+    constexpr int F=64,M=3;
+    for(int h:{1536,2112,3072}) {
+        require(!rk_npu_moe_quant_query(h,F,&revision) && revision==2,"adaptive cache policy");
+        rk_npu_moe_w8_config cfg;rk_npu_moe_w8_config_init(&cfg,h,F,1,0,1,M);
+        std::vector<int8_t> gate(h*F*2),down(h*F);
+        std::vector<float> gs(F*2,.003f),ds(h,.005f),input(M*h),a(M*h),b(M*h);
+        for(size_t i=0;i<gate.size();++i)gate[i]=int8_t(int((i*7+i/17)%7)-3);
+        for(int k=0;k<h;++k)gate[k*2*F]=4;
+        for(size_t i=0;i<down.size();++i)down[i]=int8_t(int(i%15)-7);
+        for(size_t i=0;i<input.size();++i)input[i]=std::cos(.13f*float(i));
+        rk_npu_moe_w8_expert expert{gate.data(),gs.data(),down.data(),ds.data()};
+        auto* fixed=rk_npu_moe_quant_weights_create(domain,&cfg.weights,&expert);
+        auto* packed=rk_npu_moe_quant_weights_create_full_k(domain,&cfg.weights,&expert);
+        auto* slots=rk_npu_moe_quant_slots_create(domain,&cfg.weights);
+        auto* work=rk_npu_moe_quant_workspace_create(domain,&cfg);
+        require(fixed && packed && slots && work,"create partition test");
+        std::vector<uint8_t> blob(rk_npu_moe_quant_expert_blob_bytes(packed));
+        require(!rk_npu_moe_quant_export_expert(packed,0,blob.data(),blob.size()),"export partition");
+        require(!rk_npu_moe_quant_import_expert(slots,0,blob.data(),blob.size()),"import partition");
+        const int32_t ids[M]={};const float routes[M]={1,1,1};
+        rk_npu_moe_w8_timings t{};
+        require(!rk_npu_moe_w8_run_f32(work,fixed,M,input.data(),ids,routes,a.data(),nullptr),"K512 control");
+        require(!rk_npu_moe_w8_run_f32(work,slots,M,input.data(),ids,routes,b.data(),&t),"adaptive K import");
+        require(a==b && t.gemm_tasks==(h==1536?3u:5u),"adaptive gate tile or output");
+        rk_npu_moe_w8_workspace_free(work);
+        for(auto* bank:{fixed,packed,slots})rk_npu_moe_w8_weights_free(bank);
+    }
+    std::puts("Adaptive W4 gate partitions passed");
+}
+
 int main() try {
     constexpr int H=2048,F=512,E=3,K=2;
     auto* ctx=rk_npu_open(nullptr);require(ctx,"open NPU");
     auto* domain=rk_npu_iommu_domain_create(ctx,15);require(domain,"create domain");
+    check_partitions(domain);
     std::vector<std::vector<int8_t>> gate(E),down(E);
     std::vector<std::vector<float>> gs(E),ds(E);
     std::vector<rk_npu_moe_w8_expert> experts(E);
@@ -275,7 +368,7 @@ int main() try {
     std::vector<uint8_t> blob(stride),roundtrip(stride);
     auto* packed=rk_npu_moe_quant_weights_create_full_k(domain,&cfg.weights,experts.data());
     require(packed,"prepare certified W4 records");
-    check_top16(domain,cfg,packed);
+    check_wide_routes(domain,cfg,packed);
     constexpr unsigned gate_waves[E]={1,2,4};
     for(int expert:{0,2,1,0}) {
         const int physical=(expert+1)%E;

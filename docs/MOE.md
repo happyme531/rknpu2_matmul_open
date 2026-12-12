@@ -94,6 +94,9 @@ rounding, FP32 scale vectors, other host containers and thread stacks.
   M1/5/128 and 1/2/3 NPU cores. It checks that the shared W8 entry
   cannot be exported or overwritten as a routed slot. Batch results also match
   single-row controls at H2048, where gathering five rows exceeds one copy.
+  Wider top-16/17/32/33 cases compare with independent top-1 calls followed by
+  rank-ordered FMA. These include an empty middle rank window, a final row
+  with an invalid input scale and a pre-quantized input reference.
 - `test_moe_w8 --w4-wide` checks the H8128 boundary against an independent
   integer/float oracle, including splitting one shared input row across copies.
 - `tools/ling_moe_probe/compare_api.cpp` compares both public input entries to
@@ -111,24 +114,45 @@ entries keep routed weights in packed INT4 and the shared expert in INT8.
 They reuse the same run/free functions with compatible mixed handles and
 require H/I multiples of64, H<=8128, normal input and CPU middle.
 
-Native expert record v3 stores gate/up in its certified execution layout.
-The low three bits of the last down correction identify K<=512 (1), full K
-(2), or K1024 for H2048 (3). Import removes the tag from the correction.
-Record sizes and page strides match v2. Rebuild v2 caches before import.
-Existing v3 records retain their original layout. Repack H2048 weights to
-enable K1024. Older readers reject the new tag.
+Routed W4 gate/up banks allocate at most 8 MiB per mapping. Each down bank
+holds the same experts in half the space. These allocations are independent
+of the record stride and the number of experts in the resident or paged bank.
 
-An all-W4 `rk_npu_moe_quant_workspace_create` without a shared expert
-supports up to 16 routes per token at `max_rows <= 128`. Larger prompts
-can be split by row. Every row reduces all routed outputs in rank order.
-For top-k above 8 and fewer rows than CPU threads, workers split the
-output channels in groups of 64 and reduce all ranks of their channels.
+Native expert record v3 stores the certified gate/up layout in the low three
+bits of the last down correction. Import removes these bits. Tag 1 uses
+K<=512. Tag 2 divides H into the fewest slices allowed by the native K
+limit. Tag 3 uses twice that slice count. Slice widths round up to a multiple
+of 32, with a shorter final slice as needed. At H2048 the three tags still
+mean K512, K2048 and K1024. Existing v3 records retain their arithmetic.
+Use `rk_npu_moe_quant_query` to validate H and I and obtain the packing
+revision for newly prepared expert stores. The record ABI is versioned
+separately. Older readers can reject the extended partition choices.
 
-The mixed bank and `rk_npu_moe_quant_weights_create_full_k` use one gate/up
-tile when H fits the native limit and the weights certify the full INT16
-partial. At H2048, the next candidate uses two K1024 tiles. Both halves
-must pass the bounds check for every output channel. The fallback uses
-certified K<=512 partials. Each extra wave synchronizes only its active rows.
+The mixed bank and `rk_npu_moe_quant_weights_create_full_k` check the
+wide, split and conservative partitions against the INT16 bounds for
+every output channel. Only distinct candidates wider than the conservative
+tile are tried before it. Each job writes adjacent gate/up partials. One
+sync covers the active region. Down reuses the result buffer after all
+workers finish reading the gate/up output.
+
+An all-W4 bank without a shared expert accepts the full logical top-k
+and up to 256 rows. The workspace schedules up to 16 ranks per pass,
+retaining the FP32 accumulator between passes. A zero route contributes
+nothing, including in a completely empty pass. The scheduler bounds row
+count by gather capacity and the K layout of the current bank. Short,
+wide top-k reductions distribute output channels in groups of 64.
+Every output channel uses exactly the original rank order. Input validation
+and activation quantization cover the entire logical call before submission.
+Each physical row tile shares its packed input across all rank windows.
+
+The output arena fits the larger of a full down output and the conservative
+gate partials for eight routes per row, with at least one full row even for
+wide top-k. When the requested tile could exceed that space, the runner uses
+the current bank's narrowest K tile to cap its rows. Slot replacement and
+weight rebinding can therefore change the internal row count without resizing
+the workspace. At H2048/I512 with 128 rows, top-16 and three cores, K1024
+allows all 128 rows. A bank containing K512 uses at most 64.
+
 Shared gate/up and Down split N across the active
 cores and join the mixed command chains. Input quantization and CPU middle
 use the MoE nearest-even rule for both expert types. Shared and routed widths

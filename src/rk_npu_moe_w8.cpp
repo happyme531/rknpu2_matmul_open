@@ -372,18 +372,46 @@ static bool expert_is_w4(Mode mode,int expert,int routed) {
 static bool uses_w8(Mode mode,const rk_npu_moe_w8_weight_config& c) {
     return mode==Mode::W8 || (mode==Mode::RoutedW4SharedW8 && c.shared_expert);
 }
-static int gate_tile(Mode mode,int hidden) {
-    return mode!=Mode::W8?std::min(hidden,512):hidden;
-}
-static bool can_use_full_gate(int hidden) {
-    return hidden>512 && hidden<=rknpu2_matmul_open::detail::I4_K_TILE_MAX;
-}
-// W4 corrections are multiples of eight. Use the low bits of the last down
-// correction to tag the record without adding a page to its aligned stride.
-constexpr int32_t record_tag_mask=7, record_sliced=1, record_full_k=2, record_k1024=3;
+// Three v3 record tags fit in the spare low bits of the last W4
+// correction. The cache reader reconstructs the tile from H alone.
+struct GatePartitions {
+    static constexpr int32_t tag_mask=7;
+    int base,wide,split;
+
+    explicit GatePartitions(int hidden) {
+        const int parts=ceil_div(hidden,rknpu2_matmul_open::detail::I4_K_TILE_MAX);
+        base=std::min(hidden,512);
+        wide=align_up(ceil_div(hidden,parts),32);
+        split=align_up(ceil_div(hidden,2*parts),32);
+    }
+    int certify(int hidden,int columns,const int8_t* weights,bool adaptive) const {
+        using rknpu2_matmul_open::detail::bound_i4_weights;
+        rknpu2_matmul_open::detail::I4WeightBound bound;
+        if(!adaptive || wide==base)
+            check(bound_i4_weights(hidden,columns,weights,base,bound));
+        else if(split>base)
+            check(bound_i4_weights(hidden,columns,weights,wide,bound,{split,base}));
+        else
+            check(bound_i4_weights(hidden,columns,weights,wide,bound,{base}));
+        return bound.k_tile;
+    }
+    int32_t tag(int tile) const {
+        return tile==base?1:tile==wide?2:3;
+    }
+    int decode(int32_t tag) const {
+        if(tag==1)return base;
+        if(tag==2 && wide>base)return wide;
+        if(tag==3 && split>base)return split;
+        return 0;
+    }
+};
 static bool valid_w4(const rk_npu_moe_w8_weight_config& c) {
     return valid(c) && c.hidden%64==0 && c.intermediate%64==0 &&
         c.hidden<=rknpu2_matmul_open::detail::I4_N_TILE_MAX;
+}
+static bool valid_w4_workspace(const rk_npu_moe_w8_config& c) {
+    return valid(c,c.weights.shared_expert?8:c.weights.routed_experts) &&
+        valid_w4(c.weights) && c.middle==RK_NPU_MOE_MIDDLE_CPU && !c.native_input;
 }
 struct Weights {
     Device device;
@@ -404,8 +432,9 @@ struct Weights {
         std::vector<std::shared_ptr<Buffer>> gate_banks,down_banks;
         const bool w4=mode!=Mode::W8,has_w8=uses_w8(mode,c);
         const int w4_count=w4?c.routed_experts+(mode==Mode::W4?c.shared_expert:0):0;
+        const GatePartitions partitions(H);
         gate_tiles.assign(count,H);
-        std::fill_n(gate_tiles.begin(),w4_count,gate_tile(mode,H));
+        std::fill_n(gate_tiles.begin(),w4_count,partitions.base);
         uint32_t bank_flags=RK_NPU_MEM_DATA_DEFAULT;
         if(device.ctx->iommu_enabled && device.ctx->driver_version>=908)
             bank_flags|=RK_NPU_MEM_IOMMU_LIMIT_IOVA_ALIGNMENT;
@@ -456,17 +485,9 @@ struct Weights {
             for(const auto* scales:{&gs[e],&ds[e]})for(float s:*scales)
                 if(!(s>0) || !std::isfinite(s))throw Failure{RK_NPU_ERR_PARAM};
             if(i4) {
-                rknpu2_matmul_open::detail::I4WeightBound bound;
-                auto& gate_k_tile=gate_tiles[e];
-                const bool try_full=(certify_full_k || mode==Mode::RoutedW4SharedW8) && can_use_full_gate(H);
-                using rknpu2_matmul_open::detail::bound_i4_weights;
-                if(try_full && H==2048)
-                    check(bound_i4_weights(H,2*N,x.gate_up,H,bound,{1024,gate_k_tile}));
-                else if(try_full)
-                    check(bound_i4_weights(H,2*N,x.gate_up,H,bound,{gate_k_tile}));
-                else
-                    check(bound_i4_weights(H,2*N,x.gate_up,gate_k_tile,bound));
-                gate_k_tile=bound.k_tile;
+                const bool adaptive=certify_full_k || mode==Mode::RoutedW4SharedW8;
+                const int gate_k_tile=partitions.certify(H,2*N,x.gate_up,adaptive);
+                gate_tiles[e]=gate_k_tile;
                 gcor[e].assign(2*N,0);
                 for(int row=0;row<H;++row)for(int col=0;col<2*N;++col)
                     gcor[e][col]+=8*x.gate_up[size_t(row)*2*N+col];
@@ -510,7 +531,7 @@ struct Weights {
 struct Assignment {int token,slot;};
 struct Job {
     int expert,rows,offset,core;
-    int gate_waves=1;
+    int gate_waves=1,partial_row=0;
     bool w4=false;
     rk_npu_matmul_i8_config gcfg{},dcfg{};
     rk_npu_mem ga{},gc{},da{},dc{};
@@ -520,14 +541,43 @@ struct GemmTask {
     rk_npu_mem input{},weight{},output{};
 };
 struct OutputRow {const int32_t* data;const float* scales;int rows,row;float scale;const int32_t* correction=nullptr;};
+// A single workspace accepts any logical top-k. Bound the physical
+// dispatch by both gather descriptors and gate/up partial storage.
+struct Dispatch {
+    int rows,ranks,worst_waves;
+    size_t assignments,output_bytes;
+
+    Dispatch(const rk_npu_moe_w8_config& c,Mode mode) {
+        const int h=c.weights.hidden,n=c.weights.intermediate;
+        ranks=std::min(c.top_k,16);
+        rows=std::min(c.max_rows,ranks<=8?256:(c.npu_cores==1?64:128));
+        const int slots=ranks+c.weights.shared_expert;
+        assignments=size_t(rows)*slots;
+        worst_waves=mode==Mode::W8?1:ceil_div(h,GatePartitions(h).base);
+        // Gate and down never own the output concurrently. Budget the
+        // larger of Down and the worst-case gate for up to eight routes,
+        // with room for at least one whole row in every layout.
+        const size_t gate_rows=std::max(slots,rows*(std::min(ranks,8)+c.weights.shared_expert));
+        output_bytes=4*std::max(assignments*h,gate_rows*2*n*worst_waves);
+    }
+    int tile_rows(const Weights& w,int requested) const {
+        const size_t row_bytes=size_t(ranks+w.config.shared_expert)*2*w.config.intermediate*4;
+        const int count=std::min(rows,requested);
+        if(row_bytes*worst_waves*count<=output_bytes)return count;
+        // Banks can be rebound or populated by slot exchange between runs.
+        const int tile=*std::min_element(w.gate_tiles.begin(),w.gate_tiles.end());
+        const int waves=ceil_div(w.config.hidden,tile);
+        return std::min(count,int(output_bytes/(row_bytes*waves)));
+    }
+};
 struct Workspace {
     Device device;
     rk_npu_moe_w8_config config;
-    Buffer input,gate_a,gate_c,down_a,down_c,middle_gate,middle_up,lut_input,lut_output;
+    Buffer input,gate_a,down_a,result,middle_gate,middle_up,lut_input,lut_output;
     Commands gather_cmd,gate_cmd,down_cmd,middle_cmd,lut_cmd,gate4_cmd,down4_cmd;
     Buffer input4;
     Mode mode;
-    size_t gate_wave_stride=0;
+    Dispatch dispatch;
     std::vector<float> input_scales;
     std::vector<std::vector<Assignment>> groups;
     std::vector<Assignment> ordered;
@@ -537,30 +587,33 @@ struct Workspace {
     std::vector<int8_t> input_codes;
     std::vector<OutputRow> output_rows;
     std::atomic_flag busy=ATOMIC_FLAG_INIT;
-    Workspace(rk_npu_iommu_domain* domain,const rk_npu_moe_w8_config& c,Mode recipe=Mode::W8):device(domain),config(c),mode(recipe) {
+    Workspace(rk_npu_iommu_domain* domain,const rk_npu_moe_w8_config& c,Mode recipe=Mode::W8):device(domain),config(c),mode(recipe),dispatch(c,recipe) {
         const int H=c.weights.hidden,N=c.weights.intermediate;
         const bool w4=mode!=Mode::W8,has_w8=uses_w8(mode,c.weights);
-        const int gate_waves=ceil_div(H,gate_tile(mode,H));
-        const size_t max=size_t(c.max_rows)*(c.top_k+c.weights.shared_expert);
-        gate_wave_stride=max*2*N*4;
+        const size_t max=dispatch.assignments;
         if(has_w8)input.alloc(device,size_t(c.max_rows)*H);
         else input_codes.resize(size_t(c.max_rows)*H);
-        gate_a.alloc(device,max*H);gate_c.alloc(device,gate_wave_stride*gate_waves);
-        down_a.alloc(device,max*N);down_c.alloc(device,max*H*4);
+        gate_a.alloc(device,max*H);
+        down_a.alloc(device,max*N);
+        result.alloc(device,dispatch.output_bytes);
         gate_a.sync(gate_a.mem.size,RK_NPU_SYNC_TO_DEVICE);
         gather_cmd.alloc(device,max*(w4?2:ceil_div(H,I8_COPY_MAX_CHANNELS)));gather_cmd.prepare_copies();
+        // At most one short job per expert, plus the full 64-row jobs.
+        const size_t jobs_max=std::min(max,size_t(c.weights.routed_experts)+c.weights.shared_expert+max/64);
         if(w4) {
-            input4.alloc(device,size_t(c.max_rows+1)*H);
-            gate4_cmd.alloc(device,(max/32+512)*gate_waves,rknpu2_matmul_open::detail::I4_COMMAND_WORDS);
-            down4_cmd.alloc(device,max/32+512,rknpu2_matmul_open::detail::I4_COMMAND_WORDS);
+            input4.alloc(device,size_t(dispatch.rows+1)*H);
+            // A mixed chain can also have one shared W8 job per core and tile.
+            const size_t command_jobs=has_w8?max/32+512:jobs_max;
+            gate4_cmd.alloc(device,command_jobs*dispatch.worst_waves,rknpu2_matmul_open::detail::I4_COMMAND_WORDS);
+            down4_cmd.alloc(device,command_jobs,rknpu2_matmul_open::detail::I4_COMMAND_WORDS);
         }
         if(has_w8) {
             gate_cmd.alloc(device,max/32+512);down_cmd.alloc(device,max/32+512);
         }
         input_scales.resize(c.max_rows);output_rows.resize(max);
         groups.resize(c.weights.routed_experts+c.weights.shared_expert);
-        for(auto& g:groups)g.reserve(max);
-        ordered.resize(max);jobs.reserve(max);
+        for(auto& g:groups)g.reserve(dispatch.rows);
+        ordered.resize(max);jobs.reserve(jobs_max);
         if(c.middle==RK_NPU_MOE_MIDDLE_NPU_LUT) {
             middle_gate.alloc(device,max*N*4);middle_up.alloc(device,max*N*4);
             lut_input.alloc(device,32);lut_output.alloc(device,size_t(c.npu_cores)*32);
@@ -572,75 +625,97 @@ struct Workspace {
     }
     uint64_t bytes() const {
         uint64_t sum=0;
-        for(auto* b:{&input4,&input,&gate_a,&gate_c,&down_a,&down_c,&middle_gate,&middle_up,&lut_input,&lut_output})sum+=b->mem.size;
+        for(auto* b:{&input4,&input,&gate_a,&down_a,&result,&middle_gate,&middle_up,&lut_input,&lut_output})sum+=b->mem.size;
         for(auto* c:{&gather_cmd,&gate_cmd,&down_cmd,&middle_cmd,&lut_cmd,&gate4_cmd,&down4_cmd})sum+=c->cmd.mem.size+c->task.mem.size;
         return sum;
     }
     void run(const Weights& weights,int rows,const void* source,bool f32,const float* scales,
              const int32_t* ids,const float* route_weights,float* output,rk_npu_moe_w8_timings& t) {
-        const auto begin=Clock::now();auto at=begin;
-        const int H=config.weights.hidden,N=config.weights.intermediate,R=config.weights.routed_experts;
-        const int top=config.top_k,slots=top+config.weights.shared_expert,cores=config.npu_cores,threads=config.cpu_threads;
-        const bool native=config.native_input,npu=config.middle==RK_NPU_MOE_MIDDLE_NPU_LUT;
-        const bool w4=mode!=Mode::W8,has_w8=uses_w8(mode,config.weights);
-        const bool mixed_chain=w4 && has_w8;
+        const auto begin=Clock::now();
+        const int H=config.weights.hidden,top=config.top_k;
         if(mode!=weights.mode || !same(config.weights,weights.config))throw Failure{RK_NPU_ERR_PARAM};
         if(device.ctx->id!=weights.device.ctx->id || device.domain->id!=weights.device.domain->id)
             throw Failure{RK_NPU_ERR_DOMAIN};
-        if(npu && !weights.lut_scales)throw Failure{RK_NPU_ERR_PARAM};
-        for(int i=0;i<rows*top;++i)if(ids[i]<0 || ids[i]>=R || !std::isfinite(route_weights[i]) || route_weights[i]<0)
-            throw Failure{RK_NPU_ERR_PARAM};
-        auto* q=has_w8?static_cast<int8_t*>(input.mem.vaddr):input_codes.data();
+        if(config.middle==RK_NPU_MOE_MIDDLE_NPU_LUT && !weights.lut_scales)throw Failure{RK_NPU_ERR_PARAM};
+        for(size_t i=0;i<size_t(rows)*top;++i)
+            if(ids[i]<0 || ids[i]>=config.weights.routed_experts ||
+               !std::isfinite(route_weights[i]) || route_weights[i]<0)throw Failure{RK_NPU_ERR_PARAM};
+        // Validate the entire logical input before the first submission.
+        // Physical rank windows reuse each token's quantized row and scale.
+        const int threads=config.cpu_threads;
+        auto* codes=uses_w8(mode,config.weights)?static_cast<int8_t*>(input.mem.vaddr):input_codes.data();
         if(f32) {
             workers(threads,[&](int w){for(int r=w;r<rows;r+=threads)
-                input_scales[r]=quantize<true>(static_cast<const float*>(source)+size_t(r)*H,H,q+size_t(r)*H);});
+                input_scales[r]=quantize<true>(static_cast<const float*>(source)+size_t(r)*H,H,codes+size_t(r)*H);});
         } else {
-            std::memcpy(q,source,size_t(rows)*H);std::copy(scales,scales+rows,input_scales.begin());
+            std::memcpy(codes,source,size_t(rows)*H);
+            std::copy(scales,scales+rows,input_scales.begin());
         }
-        for(int r=0;r<rows;++r)if(!(input_scales[r]>0) || !std::isfinite(input_scales[r]))throw Failure{RK_NPU_ERR_PARAM};
-        if(w4)workers(threads,[&](int worker){for(int r=worker;r<rows;r+=threads) {
-            auto* dst=static_cast<uint8_t*>(input4.mem.vaddr)+size_t(r)*H;
-            for(int k=0;k<H;k+=32)split32(q+size_t(r)*H+k,dst+k/2,dst+H/2+k/2);
-            if(rows==1)for(int k=0;k<H;k+=32)split32(q+k,dst+H+k,dst+H+k+16);
-        }});
-        t.input_us=us(at);at=Clock::now();
+        for(int r=0;r<rows;++r)
+            if(!(input_scales[r]>0) || !std::isfinite(input_scales[r]))throw Failure{RK_NPU_ERR_PARAM};
+        t.input_us=us(begin);
+        const int height=dispatch.tile_rows(weights,rows);
+        for(int first=0;first<rows;first+=height) {
+            const size_t offset=size_t(first)*H;
+            const int count=std::min(height,rows-first);
+            if(mode!=Mode::W8) {
+                const auto at=Clock::now();
+                workers(threads,[&](int w){for(int r=w;r<count;r+=threads) {
+                    const auto* q=codes+offset+size_t(r)*H;
+                    auto* dst=static_cast<uint8_t*>(input4.mem.vaddr)+size_t(r)*H;
+                    for(int k=0;k<H;k+=32)split32(q+k,dst+k/2,dst+H/2+k/2);
+                    if(count==1)for(int k=0;k<H;k+=32)split32(q+k,dst+H+k,dst+H+k+16);
+                }});
+                t.input_us+=us(at);
+            }
+            bool synced=false;
+            for(int rank=0;rank<top;rank+=dispatch.ranks) {
+                const size_t index=size_t(first)*top+rank;
+                run_tile(weights,count,input_scales.data()+first,ids+index,route_weights+index,
+                         output+offset,std::min(dispatch.ranks,top-rank),rank!=0,synced,t);
+            }
+        }
+        t.total_us=us(begin);
+    }
+    void run_tile(const Weights& weights,int rows,const float* scales,
+                  const int32_t* ids,const float* route_weights,float* output,int top,
+                  bool accumulate,bool& synced,rk_npu_moe_w8_timings& t) {
+        auto at=Clock::now();
+        const int H=config.weights.hidden,N=config.weights.intermediate,R=config.weights.routed_experts;
+        const int slots=top+config.weights.shared_expert,cores=config.npu_cores,threads=config.cpu_threads;
+        const bool native=config.native_input,npu=config.middle==RK_NPU_MOE_MIDDLE_NPU_LUT;
+        const bool w4=mode!=Mode::W8,has_w8=uses_w8(mode,config.weights);
+        const bool mixed_chain=w4 && has_w8;
         for(auto& g:groups)g.clear();
         for(int r=0;r<rows;++r) {
             // A zero coefficient omits the route before gathering or building GEMMs.
-            for(int slot=0;slot<top;++slot)if(route_weights[r*top+slot]!=0)
-                groups[ids[r*top+slot]].push_back({r,slot});
+            for(int slot=0;slot<top;++slot)if(route_weights[size_t(r)*config.top_k+slot]!=0)
+                groups[ids[size_t(r)*config.top_k+slot]].push_back({r,slot});
             if(config.weights.shared_expert)groups[R].push_back({r,top});
         }
         jobs.clear();
         const int tile=w4?64:(native?84:128);
-        // Pack longest partitions first. At H=2048 the K512 jobs occupy
-        // waves 0..3, K1024 jobs 0..1 and full-K jobs just wave 0.
-        size_t multi_end=0,pair_end=0,single_end=0,gate_tasks=0;
-        if(w4 && gate_tile(mode,H)<H)
-            for(int e=0;e<int(groups.size());++e) {
-                if(weights.gate_tiles[e]*2<H)pair_end+=groups[e].size();
-                if(weights.gate_tiles[e]<H)single_end+=groups[e].size();
-            }
+        // Keep each job's integer partials adjacent regardless of its K layout.
+        size_t assignments=0,partial_rows=0,gate_tasks=0;
         for(int e=0;e<int(groups.size());++e) {
             const auto& group=groups[e];
             if(group.empty())continue;
             const int waves=ceil_div(H,weights.gate_tiles[e]);
-            auto& offset=waves>2?multi_end:(waves==2?pair_end:single_end);
             const bool i4=expert_is_w4(mode,e,R);
             for(size_t first=0;first<group.size();first+=tile) {
-                Job j{};j.expert=e;j.rows=int(std::min<size_t>(tile,group.size()-first));j.offset=int(offset);
-                j.w4=i4;j.gate_waves=waves;
-                std::copy_n(group.begin()+first,j.rows,ordered.begin()+offset);
-                offset+=j.rows;
+                Job j{};j.expert=e;j.rows=int(std::min<size_t>(tile,group.size()-first));j.offset=int(assignments);
+                j.w4=i4;j.gate_waves=waves;j.partial_row=int(partial_rows);
+                std::copy_n(group.begin()+first,j.rows,ordered.begin()+assignments);
+                assignments+=j.rows;
+                partial_rows+=size_t(j.rows)*waves;
                 jobs.push_back(j);
                 if(i4)gate_tasks+=waves;
             }
         }
-        const size_t assignments=single_end;
         if(!assignments) {
-            t.schedule_us=us(at);at=Clock::now();
-            std::fill_n(output,size_t(rows)*H,0.f);
-            t.combine_us=us(at);t.total_us=us(begin);
+            t.schedule_us+=us(at);at=Clock::now();
+            if(!accumulate)std::fill_n(output,size_t(rows)*H,0.f);
+            t.combine_us+=us(at);
             return;
         }
         std::stable_sort(jobs.begin(),jobs.end(),[](const Job& a,const Job& b){return a.rows>b.rows;});
@@ -656,11 +731,11 @@ struct Workspace {
                 c->c_layout=RK_NPU_I8_C_LAYOUT_NATIVE_N4_M4;c->out_dtype=RK_NPU_I8_OUT_INT32;
             }
             if(npu)j.gcfg.out_dtype=RK_NPU_I8_OUT_FP32;
-            j.ga=gate_a.view(size_t(j.offset)*H,size_t(j.rows)*H);j.gc=gate_c.view(size_t(j.offset)*2*N*4,size_t(j.rows)*2*N*4);
-            j.da=down_a.view(size_t(j.offset)*N,size_t(j.rows)*N);j.dc=down_c.view(size_t(j.offset)*H*4,size_t(j.rows)*H*4);
+            j.ga=gate_a.view(size_t(j.offset)*H,size_t(j.rows)*H);j.gc=result.view(size_t(j.partial_row)*2*N*4,size_t(j.rows)*2*N*4);
+            j.da=down_a.view(size_t(j.offset)*N,size_t(j.rows)*N);j.dc=result.view(size_t(j.offset)*H*4,size_t(j.rows)*H*4);
             if(w4 && rows==1 && j.rows==1)j.ga=j.w4?input4.view(H,H):input.view(0,H);
         }
-        t.schedule_us=us(at);at=Clock::now();
+        t.schedule_us+=us(at);at=Clock::now();
         std::vector<rknpu2_matmul_open::detail::I8GroupItem> gi,di,g4,d4,all;std::vector<std::vector<I8Copy>> copies(jobs.size());
         std::vector<MiddleItem> middle;middle.reserve(npu?size_t(rows)*slots*2:0);
         // Resize once before storing pointers in g4; retain the arena between calls.
@@ -682,7 +757,7 @@ struct Workspace {
                     rk_npu_matmul_i8_config_init(&item.config,j.rows,2*N,width);
                     check(rk_npu_mem_view(&j.ga,size_t(first)*j.rows,size_t(width)*j.rows,&item.input));
                     check(rk_npu_mem_view(&weights.gw[j.expert],size_t(first)*N,size_t(width)*N,&item.weight));
-                    item.output=gate_c.view(size_t(wave)*gate_wave_stride+size_t(j.offset)*2*N*4,size_t(j.rows)*2*N*4);
+                    item.output=result.view(size_t(j.partial_row+wave*j.rows)*2*N*4,size_t(j.rows)*2*N*4);
                     g4.push_back({&item.config,&item.input,&item.weight,&item.output,j.core});
                 }
             } else if(!mixed_chain)gi.push_back(all.back());
@@ -728,37 +803,32 @@ struct Workspace {
                 row+=run;
             }
             if(npu)for(int row=0;row<j.rows;++row) {
-                const float scale=input_scales[ordered[j.offset+row].token];
+                const float scale=scales[ordered[j.offset+row].token];
                 const uint64_t base=weights.coeff.mem.dma_addr+size_t(j.expert)*6144,src=j.gc.dma_addr+size_t(row)*16,dest=uint64_t(j.offset+row)*N*4;
                 middle.push_back({j.core,j.rows,src,base,middle_gate.mem.dma_addr+dest,scale,true});
                 middle.push_back({j.core,j.rows,src+size_t(N)*j.rows*4,base+4096,middle_up.mem.dma_addr+dest,scale,false});
             }
         }
-        t.gather_tasks=uint32_t(gather_cmd.build_gather(all,copies));
+        t.gather_tasks+=uint32_t(gather_cmd.build_gather(all,copies));
         if(has_w8){gate_cmd.build(gi);down_cmd.build(di);}
         if(w4){gate4_cmd.build_i4(g4,mixed_chain?&gate_cmd:nullptr);down4_cmd.build_i4(d4,mixed_chain?&down_cmd:nullptr);}
-        if(npu)t.middle_tasks=uint32_t(middle_cmd.build_middle(middle,cores));
-        t.build_us=us(at);at=Clock::now();
-        if(has_w8)input.sync(size_t(rows)*H,RK_NPU_SYNC_TO_DEVICE);
-        if(w4)input4.sync(size_t(rows+(rows==1))*H,RK_NPU_SYNC_TO_DEVICE);
+        if(npu)t.middle_tasks+=uint32_t(middle_cmd.build_middle(middle,cores));
+        t.build_us+=us(at);at=Clock::now();
+        if(!synced) {
+            if(has_w8)input.sync(size_t(rows)*H,RK_NPU_SYNC_TO_DEVICE);
+            if(w4)input4.sync(size_t(rows+(rows==1))*H,RK_NPU_SYNC_TO_DEVICE);
+            synced=true;
+        }
         t.sync_us+=us(at);at=Clock::now();gather_cmd.run(device,cores,config.timeout_ms);
-        t.gather_us=us(at);at=Clock::now();if(has_w8 && !mixed_chain)t.gemm_tasks+=uint32_t(gate_cmd.run(device,cores,config.timeout_ms));
+        t.gather_us+=us(at);at=Clock::now();if(has_w8 && !mixed_chain)t.gemm_tasks+=uint32_t(gate_cmd.run(device,cores,config.timeout_ms));
         if(w4)t.gemm_tasks+=uint32_t(gate4_cmd.run(device,cores,config.timeout_ms));
-        t.gate_us=us(at);at=Clock::now();
+        t.gate_us+=us(at);at=Clock::now();
         if(npu) {
-            lut_cmd.run(device,cores,config.timeout_ms);t.lut_load_us=us(at);at=Clock::now();
-            middle_cmd.run(device,cores,config.timeout_ms);t.middle_npu_us=us(at);at=Clock::now();
+            lut_cmd.run(device,cores,config.timeout_ms);t.lut_load_us+=us(at);at=Clock::now();
+            middle_cmd.run(device,cores,config.timeout_ms);t.middle_npu_us+=us(at);at=Clock::now();
             middle_gate.sync(assignments*N*4,RK_NPU_SYNC_FROM_DEVICE);middle_up.sync(assignments*N*4,RK_NPU_SYNC_FROM_DEVICE);
         } else {
-            gate_c.sync(assignments*2*N*4,RK_NPU_SYNC_FROM_DEVICE);
-            if(pair_end) {
-                const int waves=multi_end?ceil_div(H,gate_tile(mode,H)):2;
-                for(int wave=1;wave<waves;++wave) {
-                    const size_t active_rows=wave==1?pair_end:multi_end;
-                    auto active=gate_c.view(size_t(wave)*gate_wave_stride,active_rows*2*N*4);
-                    check(rk_npu_mem_sync(device.ctx,&active,RK_NPU_SYNC_FROM_DEVICE));
-                }
-            }
+            result.sync(partial_rows*2*N*4,RK_NPU_SYNC_FROM_DEVICE);
         }
         t.sync_us+=us(at);at=Clock::now();
         workers(threads,[&](int worker){
@@ -767,7 +837,7 @@ struct Workspace {
                 const auto& j=jobs[index];const auto* acc=static_cast<const int32_t*>(j.gc.vaddr);
                 auto* target=static_cast<int8_t*>(j.da.vaddr);
                 for(int row=0;row<j.rows;++row) {
-                    const int offset=j.offset+row;const float sa=input_scales[ordered[offset].token];
+                    const int offset=j.offset+row;const float sa=scales[ordered[offset].token];
                     float scale;
                     if(npu) {
                         const auto* g=static_cast<const float*>(middle_gate.mem.vaddr)+size_t(offset)*N;
@@ -781,7 +851,7 @@ struct Workspace {
                     } else {
                         const MiddleRow middle{acc,j.w4?weights.gcor[j.expert].data():nullptr,
                             weights.gs[j.expert].data(),sa,j.rows,row,N,
-                            j.gate_waves,size_t(gate_wave_stride),target,
+                            j.gate_waves,size_t(j.rows)*2*N*4,target,
                             j.w4?MiddleLayout::I4Native:native?MiddleLayout::I8Native:MiddleLayout::I8Normal};
                         scale=swiglu_quantize_row(middle);
                     }
@@ -790,10 +860,10 @@ struct Workspace {
                 }
             }
         });
-        t.middle_cpu_us=us(at);at=Clock::now();down_a.sync(assignments*N,RK_NPU_SYNC_TO_DEVICE);
+        t.middle_cpu_us+=us(at);at=Clock::now();down_a.sync(assignments*N,RK_NPU_SYNC_TO_DEVICE);
         t.sync_us+=us(at);at=Clock::now();if(has_w8 && !mixed_chain)t.gemm_tasks+=uint32_t(down_cmd.run(device,cores,config.timeout_ms));
         if(w4)t.gemm_tasks+=uint32_t(down4_cmd.run(device,cores,config.timeout_ms));
-        t.down_us=us(at);at=Clock::now();down_c.sync(assignments*H*4,RK_NPU_SYNC_FROM_DEVICE);
+        t.down_us+=us(at);at=Clock::now();result.sync(assignments*H*4,RK_NPU_SYNC_FROM_DEVICE);
         t.sync_us+=us(at);at=Clock::now();
         workers(threads,[&](int worker){
             // For short top-16 decode, distribute disjoint channel tiles
@@ -806,29 +876,29 @@ struct Workspace {
             for(int t0=first;t0<last;t0+=4)for(int n0=begin_col;n0<end_col;n0+=64)
             for(int token=t0;token<std::min(last,t0+4);++token)for(int n=n0;n<std::min(H,n0+64);n+=4) {
 #if defined(__aarch64__)
-                auto sum=vdupq_n_f32(0);
+                auto sum=accumulate?vld1q_f32(output+size_t(token)*H+n):vdupq_n_f32(0);
                 for(int slot=0;slot<slots;++slot) {
-                    if(slot<top && route_weights[token*top+slot]==0)continue;
+                    if(slot<top && route_weights[size_t(token)*config.top_k+slot]==0)continue;
                     const auto& r=output_rows[size_t(token)*slots+slot];
                     auto value=vmulq_f32(vmulq_n_f32(vcvtq_f32_s32(integer4(r.data,r.rows,r.row,n,r.correction)),r.scale),vld1q_f32(r.scales+n));
-                    sum=vfmaq_n_f32(sum,value,slot<top?route_weights[token*top+slot]:1.f);
+                    sum=vfmaq_n_f32(sum,value,slot<top?route_weights[size_t(token)*config.top_k+slot]:1.f);
                 }
                 vst1q_f32(output+size_t(token)*H+n,sum);
 #else
                 for(int lane=0;lane<4;++lane) {
-                    float sum=0;
+                    float sum=accumulate?output[size_t(token)*H+n+lane]:0.f;
                     for(int slot=0;slot<slots;++slot) {
-                        if(slot<top && route_weights[token*top+slot]==0)continue;
+                        if(slot<top && route_weights[size_t(token)*config.top_k+slot]==0)continue;
                         const auto& r=output_rows[size_t(token)*slots+slot];
                         const float value=(float(integer_at(r.data,r.rows,r.row,n+lane,r.correction))*r.scale)*r.scales[n+lane];
-                        sum+=value*(slot<top?route_weights[token*top+slot]:1.f);
+                        sum=std::fma(value,slot<top?route_weights[size_t(token)*config.top_k+slot]:1.f,sum);
                     }
                     output[size_t(token)*H+n+lane]=sum;
                 }
 #endif
             }
         });
-        t.combine_us=us(at);t.total_us=us(begin);
+        t.combine_us+=us(at);
     }
 };
 } // namespace rknpu2_matmul_open::moe
@@ -903,9 +973,16 @@ extern "C" rk_npu_moe_w8_weights* rk_npu_moe_w4_weights_create(rk_npu_iommu_doma
 }
 extern "C" rk_npu_moe_w8_workspace* rk_npu_moe_w4_workspace_create(rk_npu_iommu_domain* domain,
     const rk_npu_moe_w8_config* c) {
-    if(!domain || !c || !rknpu2_matmul_open::moe::valid(*c) || !rknpu2_matmul_open::moe::valid_w4(c->weights) ||
-       c->middle!=RK_NPU_MOE_MIDDLE_CPU || c->native_input)return nullptr;
+    if(!domain || !c || !rknpu2_matmul_open::moe::valid_w4_workspace(*c))return nullptr;
     try{return new rk_npu_moe_w8_workspace(domain,*c,rknpu2_matmul_open::moe::Mode::RoutedW4SharedW8);}catch(...){return nullptr;}
+}
+
+extern "C" int rk_npu_moe_quant_query(int hidden,int intermediate,uint32_t* packing_revision) {
+    using namespace rknpu2_matmul_open::moe;
+    if(!valid_w4({hidden,intermediate,1,0}))return RK_NPU_ERR_PARAM;
+    const GatePartitions p(hidden);
+    if(packing_revision)*packing_revision=p.split>p.base?2:1;
+    return RK_NPU_OK;
 }
 
 extern "C" rk_npu_moe_w8_weights* rk_npu_moe_quant_weights_create(rk_npu_iommu_domain* domain,
@@ -921,11 +998,8 @@ extern "C" rk_npu_moe_w8_weights* rk_npu_moe_quant_weights_create_full_k(rk_npu_
 }
 extern "C" rk_npu_moe_w8_workspace* rk_npu_moe_quant_workspace_create(rk_npu_iommu_domain* domain,
     const rk_npu_moe_w8_config* c) {
-    // Bound the gather list and partial buffers to the existing 256 x 8
-    // envelope. Every token keeps its entire rank-ordered reduction.
-    if(!domain || !c || !rknpu2_matmul_open::moe::valid(*c,16) || !rknpu2_matmul_open::moe::valid_w4(c->weights) ||
-        (c->top_k>8 && (c->weights.shared_expert || c->max_rows>128)) ||
-        c->middle!=RK_NPU_MOE_MIDDLE_CPU || c->native_input)return nullptr;
+    using namespace rknpu2_matmul_open::moe;
+    if(!domain || !c || !valid_w4_workspace(*c))return nullptr;
     try{return new rk_npu_moe_w8_workspace(domain,*c,rknpu2_matmul_open::moe::Mode::W4);}catch(...){return nullptr;}
 }
 
@@ -957,9 +1031,7 @@ extern "C" int rk_npu_moe_quant_export_expert(const rk_npu_moe_w8_weights* w,int
     put(w->gs[e].data(),w->gs[e].size()*4);put(w->ds[e].data(),w->ds[e].size()*4);
     put(w->gcor[e].data(),w->gcor[e].size()*4);
     put(w->dcor[e].data(),w->dcor[e].size()*4);
-    const int tile=w->gate_tiles[e],hidden=w->config.hidden;
-    const int32_t tag=tile==gate_tile(w->mode,hidden)?record_sliced:
-                      tile==hidden?record_full_k:record_k1024;
+    const int32_t tag=GatePartitions(w->config.hidden).tag(w->gate_tiles[e]);
     const int32_t tagged=w->dcor[e].back()|tag;
     std::memcpy(p-sizeof(tagged),&tagged,sizeof(tagged));
     return RK_NPU_OK;
@@ -980,19 +1052,15 @@ extern "C" int rk_npu_moe_quant_import_expert_timed(rk_npu_moe_w8_weights* w,int
         const auto* p=static_cast<const uint8_t*>(data);
         int32_t tagged;
         std::memcpy(&tagged,p+need-sizeof(tagged),sizeof(tagged));
-        const int32_t tag=tagged&record_tag_mask;
-        const int hidden=w->config.hidden;
-        int tile=gate_tile(w->mode,hidden);
-        if(tag==record_full_k && can_use_full_gate(hidden))tile=hidden;
-        else if(tag==record_k1024 && hidden==2048)tile=1024;
-        else if(tag!=record_sliced)return RK_NPU_ERR_PARAM;
+        const int tile=GatePartitions(w->config.hidden).decode(tagged&GatePartitions::tag_mask);
+        if(!tile)return RK_NPU_ERR_PARAM;
         auto get=[&](void* dst,size_t n){std::memcpy(dst,p,n);p+=n;};
         get(w->gw[e].vaddr,w->gw[e].size);get(w->dw[e].vaddr,w->dw[e].size);
         w->gate_tiles[e]=tile;
         get(w->gs[e].data(),w->gs[e].size()*4);get(w->ds[e].data(),w->ds[e].size()*4);
         get(w->gcor[e].data(),w->gcor[e].size()*4);
         get(w->dcor[e].data(),w->dcor[e].size()*4);
-        w->dcor[e].back()=tagged&~record_tag_mask;
+        w->dcor[e].back()=tagged&~GatePartitions::tag_mask;
         auto at=timings?Clock::now():Clock::time_point{};
         if(timings)timings->copy_us=std::chrono::duration<double,std::micro>(at-begin).count();
         for(const auto* v:{&w->gs[e],&w->ds[e]})for(float s:*v)if(!(s>0) || !std::isfinite(s))return RK_NPU_ERR_PARAM;
