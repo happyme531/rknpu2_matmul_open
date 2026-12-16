@@ -86,6 +86,16 @@ bool needs_sync(const Bo& bo) {
     }
 }
 
+/* RKNPU_ROCKET_BOS=task: a job names only the task BO (the wait needs no
+ * more; the other BOs are synced by hand). Default: every BO of the fd. */
+bool task_bo_only() {
+    static const bool on = [] {
+        const char* e = std::getenv("RKNPU_ROCKET_BOS");
+        return e && !std::strcmp(e, "task");
+    }();
+    return on;
+}
+
 /* The test rocket.ko's chain parameter: tasks run as one hardware chain,
  * so each per-core slice (its chain ends there) must be its own job. */
 bool kernel_chains() {
@@ -258,8 +268,10 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
         tasks[i].regcmd_count = tk[i]->regcfg_amount + 4;
     }
 
+    const int64_t ts = now_ns();
     fini(fd, task_bo);
     for (uint32_t h : synced) fini(fd, h);
+    if (task_bo_only()) bos.assign(1, task_bo);
 
     /* One job, or (chained kernel) one job per slice, in one SUBMIT. */
     std::vector<drm_rocket_job> jobs;
@@ -311,9 +323,10 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
     for (uint32_t h : synced) prep(fd, h, timeout_ms ? timeout_ms : 10000);
     if (elapsed_ns) *elapsed_ns = t1 - t0;
     if (debug())
-        std::fprintf(stderr, "rocket: %d tasks in %zu job(s)%s, %zu BOs (%zu synced), %.1f us\n",
+        std::fprintf(stderr, "rocket: %d tasks in %zu job(s)%s, %zu BOs (%zu synced), %.1f us, sync %.1f us\n",
                      num_tasks, jobs.size(), kernel_chains() ? " chained" : "",
-                     bos.size(), synced.size() + 1, (t1 - t0) / 1000.0);
+                     bos.size(), synced.size() + 1, (t1 - t0) / 1000.0,
+                     ((t0 - ts) + (now_ns() - t1)) / 1000.0);
     return RK_NPU_OK;
 }
 } /* namespace */
