@@ -88,6 +88,36 @@ bool needs_sync(const Bo& bo) {
     }
 }
 
+/* RKNPU_ROCKET_USERCACHE=1: the BOs the library writes without syncs
+ * ("uncached" under rknpu, small) are cleaned (DC CVAC) before a job and
+ * cleaned+invalidated (DC CIVAC) after it from user space (Linux sets
+ * SCTLR_EL1.UCI), instead of a FINI and a PREP ioctl each. */
+bool user_cache() {
+    static const bool on = [] {
+        const char* e = std::getenv("RKNPU_ROCKET_USERCACHE");
+        return e && *e == '1';
+    }();
+    return on;
+}
+size_t dline() {
+    static const size_t l = [] {
+        uint64_t ctr;
+        asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        return (size_t)4 << ((ctr >> 16) & 0xf);
+    }();
+    return l;
+}
+void cache_range(const void* p, size_t n, bool invalidate) {
+    const size_t l = dline();
+    uintptr_t a = (uintptr_t)p & ~(uintptr_t)(l - 1);
+    const uintptr_t e = (uintptr_t)p + n;
+    if (invalidate)
+        for (; a < e; a += l) asm volatile("dc civac, %0" ::"r"(a) : "memory");
+    else
+        for (; a < e; a += l) asm volatile("dc cvac, %0" ::"r"(a) : "memory");
+}
+void cache_fence() { asm volatile("dsb sy" ::: "memory"); }
+
 /* RKNPU_ROCKET_BOS=task: a job names only the task BO (the wait needs no
  * more; the other BOs are synced by hand). Default: every BO of the fd. */
 bool task_bo_only() {
@@ -270,6 +300,7 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
     for (int r = 0; r < nranges; ++r) num_tasks += (int)counts[r];
     if (num_tasks <= 0 || !task_obj_addr) return RK_NPU_ERR_PARAM;
     std::vector<uint32_t> bos, synced;
+    std::vector<std::pair<void*, uint64_t>> user_synced;
     uint32_t task_bo = 0;
     {
         std::lock_guard<std::mutex> l(g_lock);
@@ -280,8 +311,12 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
         task_bo = bo->second.handle;
         for (const auto& kv : it->second.bo_by_vaddr) {
             bos.push_back(kv.second.handle);
-            if (needs_sync(kv.second) && kv.second.handle != task_bo)
-                synced.push_back(kv.second.handle);
+            if (needs_sync(kv.second) && kv.second.handle != task_bo) {
+                if (user_cache() && kv.second.map_base)
+                    user_synced.emplace_back(kv.second.map_base, kv.second.map_size);
+                else
+                    synced.push_back(kv.second.handle);
+            }
         }
     }
 
@@ -308,6 +343,10 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
     const int64_t ts = now_ns();
     fini(fd, task_bo);
     for (uint32_t h : synced) fini(fd, h);
+    if (!user_synced.empty()) {
+        for (auto& r : user_synced) cache_range(r.first, r.second, false);
+        cache_fence();
+    }
     if (task_bo_only()) bos.assign(1, task_bo);
 
     /* One job, or (chained/spread kernel) one job per slice, in one SUBMIT. */
@@ -382,6 +421,10 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
     }
     const int64_t t1 = now_ns();
     for (uint32_t h : synced) prep(fd, h, timeout_ms ? timeout_ms : 10000);
+    if (!user_synced.empty()) {
+        for (auto& r : user_synced) cache_range(r.first, r.second, true);
+        cache_fence();
+    }
     if (elapsed_ns) *elapsed_ns = t1 - t0;
     if (Prof* p = prof()) {
         const int64_t te = now_ns();
