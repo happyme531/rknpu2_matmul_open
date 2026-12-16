@@ -1,0 +1,41 @@
+/*
+ * rk_npu_rocket.h - run the library on mainline's Rocket driver
+ * (/dev/accel/accel*, include/uapi/drm/rocket_accel.h) instead of
+ * Rockchip's rknpu DRM driver.
+ *
+ * Rocket takes the same register command streams, but runs one task per
+ * kick (an interrupt per task), one NPU core per job, one IOMMU domain per
+ * fd, and syncs whole BOs (PREP_BO/FINI_BO). The rknpu task array lives in
+ * a BO the driver reads; here obj_addr is that BO's CPU mapping, and the
+ * submit converts the tasks to Rocket tasks on the CPU.
+ */
+#ifndef RK_NPU_ROCKET_H
+#define RK_NPU_ROCKET_H
+
+#include <stdint.h>
+
+namespace rknpu2_matmul_open::rocket {
+
+/* True if fd was opened by rocket_open(). */
+bool is_rocket(int fd);
+
+/* Register an fd whose DRM driver name is "rocket". */
+void rocket_open(int fd);
+void rocket_close(int fd);
+
+/* Create and map a BO; *obj_addr is the CPU mapping (also the lookup key). */
+int create_bo(int fd, uint64_t size, uint32_t* handle, uint64_t* dma_addr,
+              void** vaddr);
+void destroy_bo(int fd, uint32_t handle, void* vaddr, uint64_t size);
+
+/* to_device: FINI_BO (flush); otherwise PREP_BO (wait for jobs, invalidate). */
+int sync_bo(int fd, uint32_t handle, bool to_device);
+
+/* Run tasks [task_start, task_start + num_tasks) of the rknpu task array at
+ * task_obj_addr as one Rocket job and wait for it. */
+int submit(int fd, uint64_t task_obj_addr, uint32_t task_start, int num_tasks,
+           uint32_t timeout_ms, int64_t* elapsed_ns);
+
+} /* namespace rknpu2_matmul_open::rocket */
+
+#endif
