@@ -442,3 +442,6 @@ add_custom_target(rknpu2_matmul_open_cpu_tests DEPENDS
 if(TARGET test_attention_command_memory)
   add_dependencies(rknpu2_matmul_open_cpu_tests test_attention_command_memory)
 endif()
+
+add_executable(probe_i8 tests/probe_i8.cpp)
+target_link_libraries(probe_i8 PRIVATE rk_npu_matmul)

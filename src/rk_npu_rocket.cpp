@@ -50,6 +50,9 @@ constexpr uint32_t kJobPingpong = 1u << 2;
 struct Bo {
     uint32_t handle;
     bool cached; /* allocated RK_NPU_MEM_CACHEABLE: the library syncs it */
+    uint64_t dma_addr;
+    void* map_base;    /* the mapping (destroy_bo unmaps it) */
+    uint64_t map_size;
 };
 
 struct FdState {
@@ -81,6 +84,12 @@ bool needs_sync(const Bo& bo) {
     case SyncMode::None: return false;
     default: return !bo.cached;
     }
+}
+
+/* RKNPU_ROCKET_SPLIT=1: each task its own job, waited for (diagnosis). */
+bool split_jobs() {
+    static const bool on = std::getenv("RKNPU_ROCKET_SPLIT") != nullptr;
+    return on;
 }
 
 bool debug() {
@@ -127,37 +136,65 @@ void rocket_close(int fd) {
 int create_bo(int fd, uint64_t size, bool cached, uint32_t* handle,
               uint64_t* dma_addr, void** vaddr) {
     if (size == 0 || size > UINT32_MAX) return RK_NPU_ERR_PARAM;
+    const uint64_t alloc = size;
     drm_rocket_create_bo c{};
-    c.size = (uint32_t)size;
+    c.size = (uint32_t)alloc;
     if (ioctl(fd, DRM_IOCTL_ROCKET_CREATE_BO, &c) < 0) return RK_NPU_ERR_IOCTL;
-    void* va = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
-                    (off_t)c.offset);
-    if (va == MAP_FAILED) {
+    void* base = mmap(nullptr, alloc, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                      (off_t)c.offset);
+    if (base == MAP_FAILED) {
         drm_gem_close gc{};
         gc.handle = c.handle;
         ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
         return RK_NPU_ERR_IOCTL;
     }
+    void* va = base;
+    const uint64_t dma = c.dma_address;
     {
         std::lock_guard<std::mutex> l(g_lock);
-        g_fds[fd].bo_by_vaddr[(uintptr_t)va] = Bo{c.handle, cached};
+        g_fds[fd].bo_by_vaddr[(uintptr_t)va] = Bo{c.handle, cached, dma, base, alloc};
     }
+    if (debug())
+        std::fprintf(stderr, "rocket: BO %u size 0x%llx at 0x%llx%s\n", c.handle,
+                     (unsigned long long)size, (unsigned long long)dma,
+                     cached ? " (cached)" : "");
     *handle = c.handle;
-    *dma_addr = c.dma_address;
+    *dma_addr = dma;
     *vaddr = va;
     return RK_NPU_OK;
 }
 
 void destroy_bo(int fd, uint32_t handle, void* vaddr, uint64_t size) {
-    if (vaddr) munmap(vaddr, size);
+    void* base = vaddr;
+    uint64_t len = size;
     {
         std::lock_guard<std::mutex> l(g_lock);
         auto it = g_fds.find(fd);
-        if (it != g_fds.end()) it->second.bo_by_vaddr.erase((uintptr_t)vaddr);
+        if (it != g_fds.end()) {
+            auto bo = it->second.bo_by_vaddr.find((uintptr_t)vaddr);
+            if (bo != it->second.bo_by_vaddr.end()) {
+                base = bo->second.map_base;
+                len = bo->second.map_size;
+                it->second.bo_by_vaddr.erase(bo);
+            }
+        }
     }
+    if (base) munmap(base, len);
     drm_gem_close gc{};
     gc.handle = handle;
     ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
+}
+
+bool find_bo(int fd, uint32_t handle, uint64_t* dma_addr) {
+    std::lock_guard<std::mutex> l(g_lock);
+    auto it = g_fds.find(fd);
+    if (it == g_fds.end()) return false;
+    for (const auto& kv : it->second.bo_by_vaddr)
+        if (kv.second.handle == handle) {
+            *dma_addr = kv.second.dma_addr;
+            return true;
+        }
+    return false;
 }
 
 int sync_bo(int fd, uint32_t handle, bool to_device) {
@@ -223,17 +260,29 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
     s.job_struct_size = sizeof(job);
 
     const int64_t t0 = now_ns();
-    if (ioctl(fd, DRM_IOCTL_ROCKET_SUBMIT, &s) < 0) {
-        std::fprintf(stderr, "rocket: SUBMIT failed: %s\n", std::strerror(errno));
-        return RK_NPU_ERR_SUBMIT;
+    const int parts = split_jobs() ? num_tasks : 1;
+    for (int p = 0; p < parts; ++p) {
+        if (parts > 1) {
+            job.tasks = (uint64_t)(uintptr_t)&tasks[p];
+            job.task_count = 1;
+        }
+        const int64_t tp = now_ns();
+        if (ioctl(fd, DRM_IOCTL_ROCKET_SUBMIT, &s) < 0) {
+            std::fprintf(stderr, "rocket: SUBMIT failed: %s\n", std::strerror(errno));
+            return RK_NPU_ERR_SUBMIT;
+        }
+        /* Every BO carries the job's write fence: waiting on one waits the job. */
+        const int w = prep(fd, task_bo, timeout_ms ? timeout_ms : 10000);
+        if (w < 0) {
+            std::fprintf(stderr, "rocket: job wait failed: %s\n", std::strerror(-w));
+            return RK_NPU_ERR_SUBMIT;
+        }
+        if (parts > 1 && debug() && now_ns() - tp > 400000000LL)
+            std::fprintf(stderr, "rocket: task %d of %d (regcmd 0x%x, %u) took %.0f ms\n", p,
+                         num_tasks, tasks[p].regcmd, tasks[p].regcmd_count,
+                         (now_ns() - tp) / 1e6);
     }
-    /* Every BO carries the job's write fence: waiting on one waits the job. */
-    const int w = prep(fd, task_bo, timeout_ms ? timeout_ms : 10000);
     const int64_t t1 = now_ns();
-    if (w < 0) {
-        std::fprintf(stderr, "rocket: job wait failed: %s\n", std::strerror(-w));
-        return RK_NPU_ERR_SUBMIT;
-    }
     for (uint32_t h : synced) prep(fd, h, timeout_ms ? timeout_ms : 10000);
     if (elapsed_ns) *elapsed_ns = t1 - t0;
     if (debug())

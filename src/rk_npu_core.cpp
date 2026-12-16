@@ -307,7 +307,29 @@ extern "C" int rk_npu_mem_import_dmabuf(
         return RK_NPU_ERR_PARAM;
     rk_npu_ctx* ctx = domain->ctx;
     std::memset(out, 0, sizeof(*out));
-    if (rknpu2_matmul_open::rocket::is_rocket(ctx->fd)) return RK_NPU_ERR_IOCTL; /* not yet */
+    if (rknpu2_matmul_open::rocket::is_rocket(ctx->fd)) {
+        drm_prime_handle rp; std::memset(&rp, 0, sizeof(rp));
+        rp.fd = dmabuf_fd;
+        if (ioctl(ctx->fd, IOCTL_PRIME_FD_TO_HANDLE, &rp) < 0) return RK_NPU_ERR_IOCTL;
+        uint64_t dma = 0;
+        if (!rknpu2_matmul_open::rocket::find_bo(ctx->fd, rp.handle, &dma)) {
+            close_gem_handle(ctx->fd, rp.handle); /* foreign: no NPU mapping */
+            return RK_NPU_ERR_DOMAIN;
+        }
+        /* The same handle as the exporting BO: never closed through this
+         * import (see rk_npu_mem_free). */
+        out->handle = rp.handle;
+        out->flags = RK_NPU_MEM_F_OWN_RKNPU | RK_NPU_MEM_F_IMPORTED | RK_NPU_MEM_F_CACHEABLE;
+        out->dma_addr = dma;
+        out->obj_addr = (uint64_t)(uintptr_t)cpu_addr;
+        out->vaddr = cpu_addr;
+        if (cpu_addr) out->flags |= RK_NPU_MEM_F_MAPPED;
+        out->size = out->capacity = size;
+        out->ctx_id = ctx->id;
+        out->iommu_domain_id = domain->id;
+        account_create(ctx, *out);
+        return RK_NPU_OK;
+    }
 
     drm_prime_handle ph; std::memset(&ph, 0, sizeof(ph));
     ph.fd = dmabuf_fd;
@@ -348,7 +370,6 @@ extern "C" int rk_npu_mem_import_dmabuf(
 extern "C" int rk_npu_mem_export_dmabuf(rk_npu_ctx* ctx, const rk_npu_mem* mem, int* out_fd) {
     if (!ctx || !mem || !out_fd || (mem->flags & RK_NPU_MEM_F_VIEW) || !same_ctx(ctx, mem))
         return RK_NPU_ERR_PARAM;
-    if (rknpu2_matmul_open::rocket::is_rocket(ctx->fd)) return RK_NPU_ERR_IOCTL; /* not yet */
     drm_prime_handle ph; std::memset(&ph, 0, sizeof(ph));
     ph.handle = mem->handle;
     ph.flags = O_CLOEXEC;
@@ -397,7 +418,8 @@ extern "C" int rk_npu_mem_free(rk_npu_ctx* ctx, rk_npu_mem* mem) {
     }
     if (!same_ctx(ctx, mem)) return RK_NPU_ERR_PARAM;
     if (rknpu2_matmul_open::rocket::is_rocket(ctx->fd)) {
-        rknpu2_matmul_open::rocket::destroy_bo(ctx->fd, mem->handle, mem->vaddr, mem->capacity);
+        if (!(mem->flags & RK_NPU_MEM_F_IMPORTED))
+            rknpu2_matmul_open::rocket::destroy_bo(ctx->fd, mem->handle, mem->vaddr, mem->capacity);
         auto& memory = ctx->memory[mem->iommu_domain_id];
         memory.live_bytes.fetch_sub(mem->capacity, std::memory_order_relaxed);
         memory.destroys.fetch_add(1, std::memory_order_relaxed);

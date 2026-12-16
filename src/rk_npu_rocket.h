@@ -29,6 +29,11 @@ int create_bo(int fd, uint64_t size, bool cached, uint32_t* handle,
               uint64_t* dma_addr, void** vaddr);
 void destroy_bo(int fd, uint32_t handle, void* vaddr, uint64_t size);
 
+/* A handle of one of this fd's own BOs (importing a dmabuf this fd
+ * exported gives the original handle back): its NPU address. Rocket maps
+ * BOs into its IOMMU only at CREATE_BO, so foreign dmabufs can't be used. */
+bool find_bo(int fd, uint32_t handle, uint64_t* dma_addr);
+
 /* to_device: FINI_BO (flush); otherwise PREP_BO (wait for jobs, invalidate). */
 int sync_bo(int fd, uint32_t handle, bool to_device);
 
