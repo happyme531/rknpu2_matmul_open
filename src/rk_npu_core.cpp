@@ -596,7 +596,8 @@ int do_submit_multicore(int fd, uint64_t task_obj_addr, int num_tasks,
     if (covered != (uint32_t)num_tasks) return RK_NPU_ERR_PARAM;
     /* Rocket: one core per job; the per-core slices run back to back. */
     if (rocket::is_rocket(fd))
-        return rocket::submit(fd, task_obj_addr, 0, num_tasks, timeout_ms, hardware_ns);
+        return rocket::submit_slices(fd, task_obj_addr, task_start, task_count, core_count,
+                                     timeout_ms, hardware_ns);
 
     rknpu_submit s; std::memset(&s, 0, sizeof(s));
     s.flags         = RKNPU_JOB_PC | RKNPU_JOB_PINGPONG;

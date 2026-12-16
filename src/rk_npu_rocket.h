@@ -42,6 +42,12 @@ int sync_bo(int fd, uint32_t handle, bool to_device);
 int submit(int fd, uint64_t task_obj_addr, uint32_t task_start, int num_tasks,
            uint32_t timeout_ms, int64_t* elapsed_ns);
 
+/* Per-core slices [task_start[i], +task_count[i]): one job, or one job per
+ * slice when the test rocket.ko chains tasks in hardware. */
+int submit_slices(int fd, uint64_t task_obj_addr, const uint32_t* task_start,
+                  const uint32_t* task_count, int nslices, uint32_t timeout_ms,
+                  int64_t* elapsed_ns);
+
 /* Run a filled-in struct rknpu_submit (its per-core slices back to back as
  * one job); sets hw_elapse_time (wall clock, microseconds as rknpu). */
 int submit_rknpu(int fd, void* rknpu_submit);

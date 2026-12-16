@@ -86,6 +86,19 @@ bool needs_sync(const Bo& bo) {
     }
 }
 
+/* The test rocket.ko's chain parameter: tasks run as one hardware chain,
+ * so each per-core slice (its chain ends there) must be its own job. */
+bool kernel_chains() {
+    static const bool on = [] {
+        FILE* f = std::fopen("/sys/module/rocket/parameters/chain", "r");
+        if (!f) return false;
+        const int c = std::fgetc(f);
+        std::fclose(f);
+        return c == 'Y' || c == '1';
+    }();
+    return on;
+}
+
 /* RKNPU_ROCKET_SPLIT=1: each task its own job, waited for (diagnosis). */
 bool split_jobs() {
     static const bool on = std::getenv("RKNPU_ROCKET_SPLIT") != nullptr;
@@ -248,16 +261,27 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
     fini(fd, task_bo);
     for (uint32_t h : synced) fini(fd, h);
 
-    drm_rocket_job job{};
-    job.tasks = (uint64_t)(uintptr_t)tasks.data();
-    job.task_count = (uint32_t)num_tasks;
-    job.task_struct_size = sizeof(drm_rocket_task);
-    job.out_bo_handles = (uint64_t)(uintptr_t)bos.data();
-    job.out_bo_handle_count = (uint32_t)bos.size();
+    /* One job, or (chained kernel) one job per slice, in one SUBMIT. */
+    std::vector<drm_rocket_job> jobs;
+    const bool per_slice = kernel_chains() && nranges > 1;
+    uint32_t first = 0;
+    for (int r = 0; r < (per_slice ? nranges : 1); ++r) {
+        drm_rocket_job j{};
+        const uint32_t count = per_slice ? counts[r] : (uint32_t)num_tasks;
+        if (count == 0) continue;
+        j.tasks = (uint64_t)(uintptr_t)&tasks[first];
+        j.task_count = count;
+        j.task_struct_size = sizeof(drm_rocket_task);
+        j.out_bo_handles = (uint64_t)(uintptr_t)bos.data();
+        j.out_bo_handle_count = (uint32_t)bos.size();
+        jobs.push_back(j);
+        first += count;
+    }
+    drm_rocket_job& job = jobs[0];
     drm_rocket_submit s{};
-    s.jobs = (uint64_t)(uintptr_t)&job;
-    s.job_count = 1;
-    s.job_struct_size = sizeof(job);
+    s.jobs = (uint64_t)(uintptr_t)jobs.data();
+    s.job_count = (uint32_t)jobs.size();
+    s.job_struct_size = sizeof(drm_rocket_job);
 
     const int64_t t0 = now_ns();
     const int parts = split_jobs() ? num_tasks : 1;
@@ -265,6 +289,7 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
         if (parts > 1) {
             job.tasks = (uint64_t)(uintptr_t)&tasks[p];
             job.task_count = 1;
+            s.job_count = 1;
         }
         const int64_t tp = now_ns();
         if (ioctl(fd, DRM_IOCTL_ROCKET_SUBMIT, &s) < 0) {
@@ -286,8 +311,9 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
     for (uint32_t h : synced) prep(fd, h, timeout_ms ? timeout_ms : 10000);
     if (elapsed_ns) *elapsed_ns = t1 - t0;
     if (debug())
-        std::fprintf(stderr, "rocket: %d tasks, %zu BOs (%zu synced), %.1f us\n",
-                     num_tasks, bos.size(), synced.size() + 1, (t1 - t0) / 1000.0);
+        std::fprintf(stderr, "rocket: %d tasks in %zu job(s)%s, %zu BOs (%zu synced), %.1f us\n",
+                     num_tasks, jobs.size(), kernel_chains() ? " chained" : "",
+                     bos.size(), synced.size() + 1, (t1 - t0) / 1000.0);
     return RK_NPU_OK;
 }
 } /* namespace */
@@ -296,6 +322,13 @@ int submit(int fd, uint64_t task_obj_addr, uint32_t task_start, int num_tasks,
            uint32_t timeout_ms, int64_t* elapsed_ns) {
     const uint32_t start = task_start, count = (uint32_t)(num_tasks > 0 ? num_tasks : 0);
     return submit_ranges(fd, task_obj_addr, &start, &count, 1, timeout_ms, elapsed_ns);
+}
+
+int submit_slices(int fd, uint64_t task_obj_addr, const uint32_t* task_start,
+                  const uint32_t* task_count, int nslices, uint32_t timeout_ms,
+                  int64_t* elapsed_ns) {
+    return submit_ranges(fd, task_obj_addr, task_start, task_count, nslices,
+                         timeout_ms, elapsed_ns);
 }
 
 int submit_rknpu(int fd, void* rknpu_submit) {
