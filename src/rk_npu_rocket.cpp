@@ -58,6 +58,7 @@ struct Bo {
 
 struct FdState {
     std::map<uintptr_t, Bo> bo_by_vaddr; /* CPU mapping -> BO */
+    std::vector<uint32_t> fences;        /* per-slice out BOs (spread) */
 };
 
 std::mutex g_lock;
@@ -99,14 +100,22 @@ bool task_bo_only() {
 
 /* The test rocket.ko's chain parameter: tasks run as one hardware chain,
  * so each per-core slice (its chain ends there) must be its own job. */
+bool module_param_on(const char* path) {
+    FILE* f = std::fopen(path, "r");
+    if (!f) return false;
+    const int c = std::fgetc(f);
+    std::fclose(f);
+    return c == 'Y' || c == '1';
+}
 bool kernel_chains() {
-    static const bool on = [] {
-        FILE* f = std::fopen("/sys/module/rocket/parameters/chain", "r");
-        if (!f) return false;
-        const int c = std::fgetc(f);
-        std::fclose(f);
-        return c == 'Y' || c == '1';
-    }();
+    static const bool on = module_param_on("/sys/module/rocket/parameters/chain");
+    return on;
+}
+/* The test rocket.ko's spread parameter: the jobs of one submit go to
+ * different cores at once, so each needs its own out BO (no implicit
+ * write-after-write dependency between them). */
+bool kernel_spreads() {
+    static const bool on = module_param_on("/sys/module/rocket/parameters/spread");
     return on;
 }
 
@@ -301,9 +310,21 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
     for (uint32_t h : synced) fini(fd, h);
     if (task_bo_only()) bos.assign(1, task_bo);
 
-    /* One job, or (chained kernel) one job per slice, in one SUBMIT. */
+    /* One job, or (chained/spread kernel) one job per slice, in one SUBMIT. */
     std::vector<drm_rocket_job> jobs;
-    const bool per_slice = kernel_chains() && nranges > 1;
+    const bool per_slice = (kernel_chains() || kernel_spreads()) && nranges > 1;
+    std::vector<uint32_t> fences;
+    if (per_slice && kernel_spreads()) {
+        std::lock_guard<std::mutex> l(g_lock);
+        auto& st = g_fds[fd];
+        while (st.fences.size() < (size_t)nranges) {
+            drm_rocket_create_bo c{};
+            c.size = 4096;
+            if (ioctl(fd, DRM_IOCTL_ROCKET_CREATE_BO, &c) < 0) return RK_NPU_ERR_IOCTL;
+            st.fences.push_back(c.handle);
+        }
+        fences.assign(st.fences.begin(), st.fences.begin() + nranges);
+    }
     uint32_t first = 0;
     for (int r = 0; r < (per_slice ? nranges : 1); ++r) {
         drm_rocket_job j{};
@@ -312,8 +333,13 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
         j.tasks = (uint64_t)(uintptr_t)&tasks[first];
         j.task_count = count;
         j.task_struct_size = sizeof(drm_rocket_task);
-        j.out_bo_handles = (uint64_t)(uintptr_t)bos.data();
-        j.out_bo_handle_count = (uint32_t)bos.size();
+        if (!fences.empty()) {
+            j.out_bo_handles = (uint64_t)(uintptr_t)&fences[r];
+            j.out_bo_handle_count = 1;
+        } else {
+            j.out_bo_handles = (uint64_t)(uintptr_t)bos.data();
+            j.out_bo_handle_count = (uint32_t)bos.size();
+        }
         jobs.push_back(j);
         first += count;
     }
@@ -336,8 +362,15 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
             std::fprintf(stderr, "rocket: SUBMIT failed: %s\n", std::strerror(errno));
             return RK_NPU_ERR_SUBMIT;
         }
-        /* Every BO carries the job's write fence: waiting on one waits the job. */
-        const int w = prep(fd, task_bo, timeout_ms ? timeout_ms : 10000);
+        /* Every BO carries the job's write fence: waiting on one waits the job
+         * (spread: each slice job fences its own BO, wait them all). */
+        int w = 0;
+        if (!fences.empty() && parts == 1) {
+            for (uint32_t h : fences)
+                if ((w = prep(fd, h, timeout_ms ? timeout_ms : 10000)) < 0) break;
+        } else {
+            w = prep(fd, task_bo, timeout_ms ? timeout_ms : 10000);
+        }
         if (w < 0) {
             std::fprintf(stderr, "rocket: job wait failed: %s\n", std::strerror(-w));
             return RK_NPU_ERR_SUBMIT;
