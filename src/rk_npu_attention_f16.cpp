@@ -1,4 +1,5 @@
 #include "rk_npu_trace.h"
+#include "rk_npu_rocket.h"
 #include "rk_npu_attention_f16_internal.h"
 #include "rk_npu_matmul_f16.h"
 #include "rk_npu_attention_f16_lut.h"
@@ -435,7 +436,9 @@ double Graph::submit(int stage){
     RK_NPU_TRACE_EVENT("rknpu.detail", "attention.graph_submit", "stage", stage,
         "query_rows", rows, "physical_M", m, "compute_length", span, "tasks", submitted_tasks,
         "npu_mask", s.core_mask);
-    if(ioctl(domain->ctx->fd,IOCTL_SUBMIT,&s)<0)throw DeviceError{{RK_NPU_ERR_SUBMIT}};
+    if(rknpu2_matmul_open::rocket::is_rocket(domain->ctx->fd)){
+        if(rknpu2_matmul_open::rocket::submit_rknpu(domain->ctx->fd,&s)!=RK_NPU_OK)throw DeviceError{{RK_NPU_ERR_SUBMIT}};
+    }else if(ioctl(domain->ctx->fd,IOCTL_SUBMIT,&s)<0)throw DeviceError{{RK_NPU_ERR_SUBMIT}};
     return s.hw_elapse_time/1000.;
 }
 void Graph::sync_scores(rk_npu_sync_dir direction){

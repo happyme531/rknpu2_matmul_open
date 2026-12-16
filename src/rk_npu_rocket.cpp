@@ -32,28 +32,55 @@ struct RknpuTask {
 #pragma pack(pop)
 static_assert(sizeof(RknpuTask) == 40, "rknpu_task layout");
 
+/* struct rknpu_submit, likewise. */
+struct RknpuSubmit {
+    uint32_t flags, timeout, task_start, task_number, task_counter;
+    int32_t priority;
+    uint64_t task_obj_addr;
+    uint32_t iommu_domain_id, reserved;
+    uint64_t task_base_addr;
+    int64_t hw_elapse_time;
+    uint32_t core_mask;
+    int32_t fence_fd;
+    struct { uint32_t task_start, task_number; } subcore_task[5];
+};
+static_assert(sizeof(RknpuSubmit) == 104, "rknpu_submit layout");
+constexpr uint32_t kJobPingpong = 1u << 2;
+
+struct Bo {
+    uint32_t handle;
+    bool cached; /* allocated RK_NPU_MEM_CACHEABLE: the library syncs it */
+};
+
 struct FdState {
-    std::map<uintptr_t, uint32_t> bo_by_vaddr; /* CPU mapping -> handle */
-    std::vector<uint32_t> handles() const {
-        std::vector<uint32_t> v;
-        v.reserve(bo_by_vaddr.size());
-        for (const auto& kv : bo_by_vaddr) v.push_back(kv.second);
-        return v;
-    }
+    std::map<uintptr_t, Bo> bo_by_vaddr; /* CPU mapping -> BO */
 };
 
 std::mutex g_lock;
 std::map<int, FdState> g_fds;
 
-/* RKNPU_ROCKET_SYNC_ALL=0 trusts the library's own mem_sync calls; the
- * default flushes every BO before a job and invalidates every BO after it
- * (rknpu BOs the library never syncs may be uncached there). */
-bool sync_all() {
-    static const bool on = [] {
-        const char* e = std::getenv("RKNPU_ROCKET_SYNC_ALL");
-        return !(e && e[0] == '0');
+/* Rocket BOs are all cached. The library syncs the ones it allocates
+ * RK_NPU_MEM_CACHEABLE and writes the rest (uncached under rknpu: command
+ * streams, tasks...) without syncs, so by default those are flushed before
+ * each job and invalidated after it. RKNPU_ROCKET_SYNC=all does that for
+ * every BO, =none for none (to see what breaks). */
+enum class SyncMode { Uncached, All, None };
+SyncMode sync_mode() {
+    static const SyncMode m = [] {
+        const char* e = std::getenv("RKNPU_ROCKET_SYNC");
+        if (e && !std::strcmp(e, "all")) return SyncMode::All;
+        if (e && !std::strcmp(e, "none")) return SyncMode::None;
+        return SyncMode::Uncached;
     }();
-    return on;
+    return m;
+}
+
+bool needs_sync(const Bo& bo) {
+    switch (sync_mode()) {
+    case SyncMode::All: return true;
+    case SyncMode::None: return false;
+    default: return !bo.cached;
+    }
 }
 
 bool debug() {
@@ -97,8 +124,8 @@ void rocket_close(int fd) {
     g_fds.erase(fd);
 }
 
-int create_bo(int fd, uint64_t size, uint32_t* handle, uint64_t* dma_addr,
-              void** vaddr) {
+int create_bo(int fd, uint64_t size, bool cached, uint32_t* handle,
+              uint64_t* dma_addr, void** vaddr) {
     if (size == 0 || size > UINT32_MAX) return RK_NPU_ERR_PARAM;
     drm_rocket_create_bo c{};
     c.size = (uint32_t)size;
@@ -113,7 +140,7 @@ int create_bo(int fd, uint64_t size, uint32_t* handle, uint64_t* dma_addr,
     }
     {
         std::lock_guard<std::mutex> l(g_lock);
-        g_fds[fd].bo_by_vaddr[(uintptr_t)va] = c.handle;
+        g_fds[fd].bo_by_vaddr[(uintptr_t)va] = Bo{c.handle, cached};
     }
     *handle = c.handle;
     *dma_addr = c.dma_address;
@@ -138,10 +165,14 @@ int sync_bo(int fd, uint32_t handle, bool to_device) {
     return r < 0 ? RK_NPU_ERR_IOCTL : RK_NPU_OK;
 }
 
-int submit(int fd, uint64_t task_obj_addr, uint32_t task_start, int num_tasks,
-           uint32_t timeout_ms, int64_t* elapsed_ns) {
+namespace {
+int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
+                  const uint32_t* counts, int nranges, uint32_t timeout_ms,
+                  int64_t* elapsed_ns) {
+    int num_tasks = 0;
+    for (int r = 0; r < nranges; ++r) num_tasks += (int)counts[r];
     if (num_tasks <= 0 || !task_obj_addr) return RK_NPU_ERR_PARAM;
-    std::vector<uint32_t> bos;
+    std::vector<uint32_t> bos, synced;
     uint32_t task_bo = 0;
     {
         std::lock_guard<std::mutex> l(g_lock);
@@ -149,30 +180,36 @@ int submit(int fd, uint64_t task_obj_addr, uint32_t task_start, int num_tasks,
         if (it == g_fds.end()) return RK_NPU_ERR_PARAM;
         auto bo = it->second.bo_by_vaddr.find((uintptr_t)task_obj_addr);
         if (bo == it->second.bo_by_vaddr.end()) return RK_NPU_ERR_PARAM;
-        task_bo = bo->second;
-        bos = it->second.handles();
+        task_bo = bo->second.handle;
+        for (const auto& kv : it->second.bo_by_vaddr) {
+            bos.push_back(kv.second.handle);
+            if (needs_sync(kv.second) && kv.second.handle != task_bo)
+                synced.push_back(kv.second.handle);
+        }
     }
 
     /* The task array was written by the CPU: read it after a CPU sync. */
     if (prep(fd, task_bo, timeout_ms) < 0) return RK_NPU_ERR_SUBMIT;
-    const RknpuTask* tk = reinterpret_cast<const RknpuTask*>(task_obj_addr) + task_start;
+    const RknpuTask* all = reinterpret_cast<const RknpuTask*>(task_obj_addr);
+    std::vector<const RknpuTask*> tk;
+    tk.reserve((size_t)num_tasks);
+    for (int r = 0; r < nranges; ++r)
+        for (uint32_t j = 0; j < counts[r]; ++j) tk.push_back(all + starts[r] + j);
     std::vector<drm_rocket_task> tasks((size_t)num_tasks);
     for (int i = 0; i < num_tasks; ++i) {
         /* Rockchip's driver programs (amount + 4 + 1) / 2 - 1 (the 4-qword
          * chain tail); Rocket programs (count + 1) / 2 - 1. */
-        if (tk[i].regcmd_addr > UINT32_MAX || (tk[i].regcmd_addr & 15)) {
+        if (tk[i]->regcmd_addr > UINT32_MAX || (tk[i]->regcmd_addr & 15)) {
             std::fprintf(stderr, "rocket: task %d regcmd 0x%llx unusable\n", i,
-                         (unsigned long long)tk[i].regcmd_addr);
+                         (unsigned long long)tk[i]->regcmd_addr);
             return RK_NPU_ERR_PARAM;
         }
-        tasks[i].regcmd = (uint32_t)tk[i].regcmd_addr;
-        tasks[i].regcmd_count = tk[i].regcfg_amount + 4;
+        tasks[i].regcmd = (uint32_t)tk[i]->regcmd_addr;
+        tasks[i].regcmd_count = tk[i]->regcfg_amount + 4;
     }
 
-    if (sync_all())
-        for (uint32_t h : bos) fini(fd, h);
-    else
-        fini(fd, task_bo);
+    fini(fd, task_bo);
+    for (uint32_t h : synced) fini(fd, h);
 
     drm_rocket_job job{};
     job.tasks = (uint64_t)(uintptr_t)tasks.data();
@@ -197,14 +234,40 @@ int submit(int fd, uint64_t task_obj_addr, uint32_t task_start, int num_tasks,
         std::fprintf(stderr, "rocket: job wait failed: %s\n", std::strerror(-w));
         return RK_NPU_ERR_SUBMIT;
     }
-    if (sync_all())
-        for (uint32_t h : bos)
-            if (h != task_bo) prep(fd, h, timeout_ms ? timeout_ms : 10000);
+    for (uint32_t h : synced) prep(fd, h, timeout_ms ? timeout_ms : 10000);
     if (elapsed_ns) *elapsed_ns = t1 - t0;
     if (debug())
-        std::fprintf(stderr, "rocket: %d tasks, %zu BOs, %.1f us\n", num_tasks,
-                     bos.size(), (t1 - t0) / 1000.0);
+        std::fprintf(stderr, "rocket: %d tasks, %zu BOs (%zu synced), %.1f us\n",
+                     num_tasks, bos.size(), synced.size() + 1, (t1 - t0) / 1000.0);
     return RK_NPU_OK;
+}
+} /* namespace */
+
+int submit(int fd, uint64_t task_obj_addr, uint32_t task_start, int num_tasks,
+           uint32_t timeout_ms, int64_t* elapsed_ns) {
+    const uint32_t start = task_start, count = (uint32_t)(num_tasks > 0 ? num_tasks : 0);
+    return submit_ranges(fd, task_obj_addr, &start, &count, 1, timeout_ms, elapsed_ns);
+}
+
+int submit_rknpu(int fd, void* rknpu_submit) {
+    auto* s = static_cast<RknpuSubmit*>(rknpu_submit);
+    if (!(s->flags & kJobPingpong)) {
+        static bool warned = false;
+        if (!warned) std::fprintf(stderr, "rocket: a job without ping-pong; Rocket always uses it\n");
+        warned = true;
+    }
+    uint32_t starts[5], counts[5];
+    int n = 0;
+    for (int slot = 0; slot < 5; ++slot)
+        if (s->subcore_task[slot].task_number) {
+            starts[n] = s->subcore_task[slot].task_start;
+            counts[n] = s->subcore_task[slot].task_number;
+            ++n;
+        }
+    int64_t ns = 0;
+    const int rc = submit_ranges(fd, s->task_obj_addr, starts, counts, n, s->timeout, &ns);
+    s->hw_elapse_time = ns / 1000; /* rknpu reports microseconds */
+    return rc;
 }
 
 } /* namespace rknpu2_matmul_open::rocket */

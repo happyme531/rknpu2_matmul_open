@@ -23,9 +23,10 @@ bool is_rocket(int fd);
 void rocket_open(int fd);
 void rocket_close(int fd);
 
-/* Create and map a BO; *obj_addr is the CPU mapping (also the lookup key). */
-int create_bo(int fd, uint64_t size, uint32_t* handle, uint64_t* dma_addr,
-              void** vaddr);
+/* Create and map a BO; *vaddr is the CPU mapping (also the lookup key).
+ * cached: the library allocated it RK_NPU_MEM_CACHEABLE and syncs it. */
+int create_bo(int fd, uint64_t size, bool cached, uint32_t* handle,
+              uint64_t* dma_addr, void** vaddr);
 void destroy_bo(int fd, uint32_t handle, void* vaddr, uint64_t size);
 
 /* to_device: FINI_BO (flush); otherwise PREP_BO (wait for jobs, invalidate). */
@@ -35,6 +36,10 @@ int sync_bo(int fd, uint32_t handle, bool to_device);
  * task_obj_addr as one Rocket job and wait for it. */
 int submit(int fd, uint64_t task_obj_addr, uint32_t task_start, int num_tasks,
            uint32_t timeout_ms, int64_t* elapsed_ns);
+
+/* Run a filled-in struct rknpu_submit (its per-core slices back to back as
+ * one job); sets hw_elapse_time (wall clock, microseconds as rknpu). */
+int submit_rknpu(int fd, void* rknpu_submit);
 
 } /* namespace rknpu2_matmul_open::rocket */
 

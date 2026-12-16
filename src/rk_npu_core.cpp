@@ -59,7 +59,9 @@ rk_npu_ctx* open_rknpu_device(const char* dev) {
         if (!ctx) return fail(ENOMEM);
         ctx->fd = fd;
         ctx->id = ctx_id(ctx);
-        ctx->driver_version = 0;
+        /* Rocket has one IOMMU domain per fd: domain ids > 0 share it
+         * (the version only lifts the library's domain-0-only check). */
+        ctx->driver_version = 900;
         ctx->iommu_enabled = true;
         rknpu2_matmul_open::rocket::rocket_open(fd);
         return ctx;
@@ -243,7 +245,8 @@ int rknpu2_matmul_open::detail::alloc_mem(rk_npu_iommu_domain* domain, uint64_t 
     if (rknpu2_matmul_open::rocket::is_rocket(ctx->fd)) {
         void* va = nullptr;
         const int rc = rknpu2_matmul_open::rocket::create_bo(
-            ctx->fd, size, &out->handle, &out->dma_addr, &va);
+            ctx->fd, size, (alloc_flags & RK_NPU_MEM_CACHEABLE) != 0,
+            &out->handle, &out->dma_addr, &va);
         if (rc != RK_NPU_OK) return rc;
         /* Rocket BOs are cached shmem: the library's syncs become
          * PREP_BO/FINI_BO. obj_addr = the mapping (see rk_npu_rocket.h). */
