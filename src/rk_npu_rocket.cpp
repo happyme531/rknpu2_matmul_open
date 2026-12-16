@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -220,8 +221,34 @@ bool find_bo(int fd, uint32_t handle, uint64_t* dma_addr) {
     return false;
 }
 
+/* RKNPU_ROCKET_PROFILE=1: totals printed at exit (library syncs, submits:
+ * whole call, its own syncs, submit+wait). */
+struct Prof {
+    std::atomic<int64_t> lib_syncs{0}, lib_sync_ns{0}, submits{0}, submit_ns{0},
+        own_sync_ns{0}, job_ns{0}, tasks{0};
+    ~Prof() {
+        if (!submits) return;
+        std::fprintf(stderr,
+                     "rocket profile: %lld submits (%lld tasks): call %.1f ms, own syncs %.1f ms, "
+                     "submit+wait %.1f ms; library syncs %lld, %.1f ms\n",
+                     (long long)submits, (long long)tasks, submit_ns / 1e6, own_sync_ns / 1e6,
+                     job_ns / 1e6, (long long)lib_syncs, lib_sync_ns / 1e6);
+    }
+};
+Prof* prof() {
+    static Prof* p = [] {
+        const char* e = std::getenv("RKNPU_ROCKET_PROFILE");
+        return (e && *e == '1') ? new Prof : nullptr;
+    }();
+    return p;
+}
+void prof_exit() { if (prof()) prof()->~Prof(); }
+const bool g_prof_atexit = (std::atexit(prof_exit), true);
+
 int sync_bo(int fd, uint32_t handle, bool to_device) {
+    const int64_t a = now_ns();
     const int r = to_device ? fini(fd, handle) : prep(fd, handle, 10000);
+    if (Prof* p = prof()) { p->lib_syncs++; p->lib_sync_ns += now_ns() - a; }
     return r < 0 ? RK_NPU_ERR_IOCTL : RK_NPU_OK;
 }
 
@@ -229,6 +256,7 @@ namespace {
 int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
                   const uint32_t* counts, int nranges, uint32_t timeout_ms,
                   int64_t* elapsed_ns) {
+    const int64_t tcall = now_ns();
     int num_tasks = 0;
     for (int r = 0; r < nranges; ++r) num_tasks += (int)counts[r];
     if (num_tasks <= 0 || !task_obj_addr) return RK_NPU_ERR_PARAM;
@@ -322,6 +350,11 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
     const int64_t t1 = now_ns();
     for (uint32_t h : synced) prep(fd, h, timeout_ms ? timeout_ms : 10000);
     if (elapsed_ns) *elapsed_ns = t1 - t0;
+    if (Prof* p = prof()) {
+        const int64_t te = now_ns();
+        p->submits++; p->tasks += num_tasks; p->submit_ns += te - tcall;
+        p->own_sync_ns += (t0 - ts) + (te - t1); p->job_ns += t1 - t0;
+    }
     if (debug())
         std::fprintf(stderr, "rocket: %d tasks in %zu job(s)%s, %zu BOs (%zu synced), %.1f us, sync %.1f us\n",
                      num_tasks, jobs.size(), kernel_chains() ? " chained" : "",
