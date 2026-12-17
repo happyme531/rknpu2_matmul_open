@@ -16,6 +16,7 @@
 #include <ctime>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -48,12 +49,22 @@ struct RknpuSubmit {
 static_assert(sizeof(RknpuSubmit) == 104, "rknpu_submit layout");
 constexpr uint32_t kJobPingpong = 1u << 2;
 
+/* A BO's CPU mapping. Shared by the BO's entry and by every submit that
+ * cleans/invalidates it by VA (USERCACHE), so destroy_bo() on another thread
+ * can't unmap it under a running submit: the last owner unmaps. */
+struct Mapping {
+    void* base;
+    uint64_t size;
+    bool unmap = true; /* rocket_close() leaves the mappings as they were */
+    Mapping(void* b, uint64_t n) : base(b), size(n) {}
+    ~Mapping() { if (unmap && base) munmap(base, size); }
+};
+
 struct Bo {
     uint32_t handle;
     bool cached; /* allocated RK_NPU_MEM_CACHEABLE: the library syncs it */
     uint64_t dma_addr;
-    void* map_base;    /* the mapping (destroy_bo unmaps it) */
-    uint64_t map_size;
+    std::shared_ptr<Mapping> map; /* unmapped when the last owner drops it */
 };
 
 struct FdState {
@@ -193,7 +204,11 @@ void rocket_open(int fd) {
 
 void rocket_close(int fd) {
     std::lock_guard<std::mutex> l(g_lock);
-    g_fds.erase(fd);
+    auto it = g_fds.find(fd);
+    if (it == g_fds.end()) return;
+    for (auto& kv : it->second.bo_by_vaddr)
+        if (kv.second.map) kv.second.map->unmap = false;
+    g_fds.erase(it);
 }
 
 int create_bo(int fd, uint64_t size, bool cached, uint32_t* handle,
@@ -215,7 +230,7 @@ int create_bo(int fd, uint64_t size, bool cached, uint32_t* handle,
     const uint64_t dma = c.dma_address;
     {
         std::lock_guard<std::mutex> l(g_lock);
-        g_fds[fd].bo_by_vaddr[(uintptr_t)va] = Bo{c.handle, cached, dma, base, alloc};
+        g_fds[fd].bo_by_vaddr[(uintptr_t)va] = Bo{c.handle, cached, dma, std::make_shared<Mapping>(base, alloc)};
     }
     if (debug())
         std::fprintf(stderr, "rocket: BO %u size 0x%llx at 0x%llx%s\n", c.handle,
@@ -228,21 +243,23 @@ int create_bo(int fd, uint64_t size, bool cached, uint32_t* handle,
 }
 
 void destroy_bo(int fd, uint32_t handle, void* vaddr, uint64_t size) {
-    void* base = vaddr;
-    uint64_t len = size;
+    std::shared_ptr<Mapping> map;
+    bool known = false;
     {
         std::lock_guard<std::mutex> l(g_lock);
         auto it = g_fds.find(fd);
         if (it != g_fds.end()) {
             auto bo = it->second.bo_by_vaddr.find((uintptr_t)vaddr);
             if (bo != it->second.bo_by_vaddr.end()) {
-                base = bo->second.map_base;
-                len = bo->second.map_size;
+                map = std::move(bo->second.map);
+                known = true;
                 it->second.bo_by_vaddr.erase(bo);
             }
         }
     }
-    if (base) munmap(base, len);
+    /* Unmaps now, or when the last submit still using it finishes. */
+    map.reset();
+    if (!known && vaddr) munmap(vaddr, size);
     drm_gem_close gc{};
     gc.handle = handle;
     ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
@@ -300,7 +317,7 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
     for (int r = 0; r < nranges; ++r) num_tasks += (int)counts[r];
     if (num_tasks <= 0 || !task_obj_addr) return RK_NPU_ERR_PARAM;
     std::vector<uint32_t> bos, synced;
-    std::vector<std::pair<void*, uint64_t>> user_synced;
+    std::vector<std::shared_ptr<Mapping>> user_synced; /* kept alive here */
     uint32_t task_bo = 0;
     {
         std::lock_guard<std::mutex> l(g_lock);
@@ -312,8 +329,8 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
         for (const auto& kv : it->second.bo_by_vaddr) {
             bos.push_back(kv.second.handle);
             if (needs_sync(kv.second) && kv.second.handle != task_bo) {
-                if (user_cache() && kv.second.map_base)
-                    user_synced.emplace_back(kv.second.map_base, kv.second.map_size);
+                if (user_cache() && kv.second.map)
+                    user_synced.push_back(kv.second.map);
                 else
                     synced.push_back(kv.second.handle);
             }
@@ -344,7 +361,7 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
     fini(fd, task_bo);
     for (uint32_t h : synced) fini(fd, h);
     if (!user_synced.empty()) {
-        for (auto& r : user_synced) cache_range(r.first, r.second, false);
+        for (auto& m : user_synced) cache_range(m->base, m->size, false);
         cache_fence();
     }
     if (task_bo_only()) bos.assign(1, task_bo);
@@ -422,7 +439,7 @@ int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
     const int64_t t1 = now_ns();
     for (uint32_t h : synced) prep(fd, h, timeout_ms ? timeout_ms : 10000);
     if (!user_synced.empty()) {
-        for (auto& r : user_synced) cache_range(r.first, r.second, true);
+        for (auto& m : user_synced) cache_range(m->base, m->size, true);
         cache_fence();
     }
     if (elapsed_ns) *elapsed_ns = t1 - t0;
