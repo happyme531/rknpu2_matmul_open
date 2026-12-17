@@ -47,6 +47,7 @@ endif()
 # ---- module sources (one translation unit per datapath + shared core) ----
 set(RK_NPU_SRCS
   src/rk_npu_core.cpp          # device / memory / submit / PC-chain (shared)
+  src/rk_npu_rocket.cpp        # mainline Rocket backend (/dev/accel)
   src/rk_npu_cpu_kernels.cpp   # CPU-side layout pack/unpack kernels
   src/rk_npu_dcomp.cpp         # standalone lossless normal codec + basic RTN
   src/rk_npu_kn_plan.cpp       # persistent split-K / multi-core-N plan
@@ -193,7 +194,7 @@ endif()
 add_executable(test_mem_api tests/test_mem_api.cpp)
 target_link_libraries(test_mem_api PRIVATE rk_npu_matmul)
 
-add_executable(test_device tests/test_device.cpp src/rk_npu_core.cpp)
+add_executable(test_device tests/test_device.cpp src/rk_npu_core.cpp src/rk_npu_rocket.cpp)
 target_include_directories(test_device PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_options(test_device PRIVATE
   -Wl,--wrap=open -Wl,--wrap=close -Wl,--wrap=ioctl
@@ -441,3 +442,6 @@ add_custom_target(rknpu2_matmul_open_cpu_tests DEPENDS
 if(TARGET test_attention_command_memory)
   add_dependencies(rknpu2_matmul_open_cpu_tests test_attention_command_memory)
 endif()
+
+add_executable(probe_i8 tests/probe_i8.cpp)
+target_link_libraries(probe_i8 PRIVATE rk_npu_matmul)
