@@ -160,6 +160,11 @@ Graph::Graph(rk_npu_iommu_domain* d,const rk_npu_attention_f16_config& c,int qr,
         c.mask_mode==RK_NPU_ATTENTION_F16_CAUSAL && rows==32 && m==128 &&
         shape.group==4 && !shape.shared_kv && !shape.balanced_heads;
 #endif
+    // Rocket maps every BO cached: a "write-combine" exponent buffer is just
+    // a buffer the backend must clean and invalidate whole around every
+    // submit (decode included, once prefill has grown it). Use the cached
+    // exponent and its ranged syncs instead.
+    if(stream_scores && rknpu2_matmul_open::rocket::is_rocket(d->ctx->fd))stream_scores=false;
     if(reuse){q.swap(reuse->q);score.swap(reuse->score);mask.swap(reuse->mask);partial.swap(reuse->partial);
         regs.swap(reuse->regs);descriptors.swap(reuse->descriptors);sum.swap(reuse->sum);
         softmax_scratch.swap(reuse->softmax_scratch);
