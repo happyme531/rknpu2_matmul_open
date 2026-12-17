@@ -398,9 +398,14 @@ extern "C" int rk_npu_mem_sync(rk_npu_ctx* ctx, const rk_npu_mem* mem, rk_npu_sy
     if (!ctx || !mem || !same_ctx(ctx, mem) ||
         !(dir == RK_NPU_SYNC_TO_DEVICE || dir == RK_NPU_SYNC_FROM_DEVICE))
         return RK_NPU_ERR_PARAM;
-    if (rknpu2_matmul_open::rocket::is_rocket(ctx->fd))
+    if (rknpu2_matmul_open::rocket::is_rocket(ctx->fd)) {
+        if (mem->flags & RK_NPU_MEM_F_VIEW)
+            return rknpu2_matmul_open::rocket::sync_range(ctx->fd, mem->handle, mem->vaddr,
+                                                          mem->size,
+                                                          dir == RK_NPU_SYNC_TO_DEVICE);
         return rknpu2_matmul_open::rocket::sync_bo(ctx->fd, mem->handle,
                                                    dir == RK_NPU_SYNC_TO_DEVICE);
+    }
     rknpu_mem_sync s; std::memset(&s, 0, sizeof(s));
     s.flags = (uint32_t)dir;
     s.obj_addr = mem->obj_addr;

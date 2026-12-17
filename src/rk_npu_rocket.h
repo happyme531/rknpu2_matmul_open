@@ -37,6 +37,10 @@ bool find_bo(int fd, uint32_t handle, uint64_t* dma_addr);
 /* to_device: FINI_BO (flush); otherwise PREP_BO (wait for jobs, invalidate). */
 int sync_bo(int fd, uint32_t handle, bool to_device);
 
+/* A range [vaddr, vaddr + size) of BO handle: with RKNPU_ROCKET_USERCACHE=1
+ * and to_device, cleaned by hand; otherwise as sync_bo (whole BO). */
+int sync_range(int fd, uint32_t handle, const void* vaddr, uint64_t size, bool to_device);
+
 /* Run tasks [task_start, task_start + num_tasks) of the rknpu task array at
  * task_obj_addr as one Rocket job and wait for it. */
 int submit(int fd, uint64_t task_obj_addr, uint32_t task_start, int num_tasks,

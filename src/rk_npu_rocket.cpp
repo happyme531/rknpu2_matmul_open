@@ -308,6 +308,21 @@ int sync_bo(int fd, uint32_t handle, bool to_device) {
     return r < 0 ? RK_NPU_ERR_IOCTL : RK_NPU_OK;
 }
 
+/* A range of a BO (an rk_npu_mem view). Rocket's PREP/FINI have no range,
+ * so FINI cleans the whole BO from the CPU caches: for the KV cache's
+ * per-token appends that is several whole-cache cleans a layer. With
+ * RKNPU_ROCKET_USERCACHE=1 a to-device range is cleaned by hand (DC CVAC
+ * over the range): the same effect on just these lines, and no job wait is
+ * needed for it. From-device ranges keep PREP (it also waits for jobs). */
+int sync_range(int fd, uint32_t handle, const void* vaddr, uint64_t size, bool to_device) {
+    if (!to_device || !user_cache() || !vaddr) return sync_bo(fd, handle, to_device);
+    const int64_t a = now_ns();
+    cache_range(vaddr, (size_t)size, false);
+    cache_fence();
+    if (Prof* p = prof()) { p->lib_syncs++; p->lib_sync_ns += now_ns() - a; }
+    return RK_NPU_OK;
+}
+
 namespace {
 int submit_ranges(int fd, uint64_t task_obj_addr, const uint32_t* starts,
                   const uint32_t* counts, int nranges, uint32_t timeout_ms,
