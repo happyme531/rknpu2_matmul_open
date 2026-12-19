@@ -84,6 +84,12 @@ uint64_t take_cpus(uint64_t allowed, int count) {
     return mask;
 }
 
+// DPU dequant uses binary16 coefficients; quantization always uses FP32.
+float output_scale(float value) {
+    static const char* mode = std::getenv("RK_NPU_W8A8_NPU_DEQUANT");
+    return mode && std::strcmp(mode, "1") == 0 ? half_to_float(float_to_half(value)) : value;
+}
+
 int8_t quant(float x, float scale) {
     float q = std::round(x / scale);
     q = std::max(-127.0f, std::min(127.0f, q));
@@ -125,7 +131,7 @@ void f16_reference(int M, int N, int K, const std::vector<uint16_t>& A,
     for (int m = 0; m < M; ++m)
         for (int n = 0; n < N; ++n)
             C[(size_t)m * N + n] = float_to_half(
-                (float)acc[(size_t)m * N + n] * as[(size_t)m] * ws[(size_t)n]);
+                (float)acc[(size_t)m * N + n] * output_scale(as[(size_t)m]) * output_scale(ws[(size_t)n]));
 }
 
 void f32_reference(int M, int N, int K, const std::vector<float>& A,
@@ -150,7 +156,7 @@ void f32_reference(int M, int N, int K, const std::vector<float>& A,
     for (int m = 0; m < M; ++m)
         for (int n = 0; n < N; ++n)
             C[(size_t)m * N + n] =
-                (float)acc[(size_t)m * N + n] * as[(size_t)m] * ws[(size_t)n];
+                (float)acc[(size_t)m * N + n] * output_scale(as[(size_t)m]) * output_scale(ws[(size_t)n]);
 }
 
 bool close_f32(const std::vector<float>& got, const std::vector<float>& ref) {
@@ -501,11 +507,14 @@ int main() {
     ok &= rk_npu_i8i8i32_autotune(ctx,&fixed_cfg,&fixed_fast,&fixed_stable)==RK_NPU_OK;
     ok &= fixed_fast.npu_core_mask==1 && fixed_fast.cpu_threads==1;
 
+    // M1 has two partitions of its own. M128 contributes additional
+    // partitions, so the second call hits and misses within the same M.
+    constexpr int family_k = 2560;
     const int family_m[] = {1, 128};
     const double frequencies[] = {16.0, 1.0};
     rk_npu_matmul_family_autotune_config family_cfg{};
     rk_npu_matmul_family_autotune_config_init(
-        &family_cfg, N, K, 2, family_m);
+        &family_cfg, N, family_k, 2, family_m);
     family_cfg.frequencies = frequencies;
     family_cfg.allowed_cpu_core_mask = allowed;
     family_cfg.warmup = 0;
@@ -529,7 +538,7 @@ int main() {
         &one_m_fast, one_m_fast_s, &one_m_stable, one_m_stable_s,
         &family_cache_hits, &family_cache_misses);
     ok &= rc == RK_NPU_OK && family_cache_hits == 0 &&
-          family_cache_misses > 0;
+          family_cache_misses > 1;
 
     family_cache_hits = family_cache_misses = 0;
     rc = rk_npu_matmul_autotune_family_cached(
@@ -537,12 +546,12 @@ int main() {
         family_cache_dir, 0,
         &family_fast, family_fast_s, &family_stable, family_stable_s,
         &family_cache_hits, &family_cache_misses);
-    ok &= rc == RK_NPU_OK && family_fast.weight_config.K == K &&
+    ok &= rc == RK_NPU_OK && family_fast.weight_config.K == family_k &&
           family_fast.weight_config.N == N &&
           family_fast_s[0].k_tile == family_fast.weight_config.k_tile &&
           family_fast_s[1].k_tile == family_fast.weight_config.k_tile &&
           family_fast.weighted_total_us > 0 && family_cache_hits > 0 &&
-          family_cache_misses > 0;
+          family_cache_misses > 1;
 
     const int cached_k_tile = family_fast.weight_config.k_tile;
     const double cached_total = family_fast.weighted_total_us;
@@ -573,14 +582,14 @@ int main() {
     rc = rk_npu_f32i8f32_dynamic_autotune_family(
         ctx, &family_cfg, &family_fast, family_fast_s,
         &family_stable, family_stable_s);
-    ok &= rc == RK_NPU_OK && family_fast.weight_config.K == K &&
+    ok &= rc == RK_NPU_OK && family_fast.weight_config.K == family_k &&
           family_fast.weight_config.N == N &&
           family_fast_s[0].op_kind == RK_NPU_MATMUL_F32I8F32_DYNAMIC &&
           family_fast_s[1].k_tile == family_fast.weight_config.k_tile &&
           family_fast.weighted_total_us > 0;
 
     rk_npu_matmul_autotune_config constrained{};
-    rk_npu_matmul_autotune_config_init(&constrained, 4, N, K);
+    rk_npu_matmul_autotune_config_init(&constrained, 4, N, family_k);
     constrained.allowed_cpu_core_mask = allowed;
     constrained.warmup = 0;
     constrained.loops = 1;

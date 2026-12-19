@@ -24,31 +24,11 @@ namespace {
  * for raw tasks. This also permits alternating handles in one workspace. */
 constexpr int I8_BODY_REGS = 65;
 
-/* int8-specific CBUF budget */
-constexpr int INT8_CBUF_ENTRY_VALUES = 64;
-/* TODO(m-tiling): performance-tune these hyperparameters by sweeping tile_m on
- * real RK3588 boards.  They are deliberately conservative for the first correct
- * implementation pass. */
-constexpr int INT8_M_TILE_MAX   = 128;
-/* CBUF data-bank budget for the input M tile.  tune_m_tile measured the real
- * correctness/submit boundary at 8 banks (tile_m*align_in <= 8*32768 = 256 KiB)
- * for align_in <= 4096: e.g. K=2048 max tile 128, K=4096 max tile 64, both exact
- * 8-bank points; 16 banks gives WRONG/SUBMIT.  4 banks (the old value) left half
- * the CBUF unused -> ~1.10-1.21x slower on K=2048/4096.  RK_CBUF_BANKS=12 leaves
- * 4 banks for the weight stream. */
-constexpr int INT8_M_TILE_BANKS = 8;
-constexpr int INT8_A_NATIVE_M_TILE_BANKS = 4;
-/* The 8-bank budget above holds only up to align_in 4096 if the old
- * feature_grains heuristic is used. With CNA_CONV_CON2=0x1e0
- * (feature_grains=30), board sweeps verify 32 rows through K=6144 and
- * 16 rows through K=8192. Beyond 8192
- * stays at 1 row until we have evidence. */
-constexpr int INT8_M_TILE_SAFE_ALIGN_IN  = 4096;   /* 8-bank budget valid up to here  */
-constexpr int INT8_M_TILE_LARGE32_ALIGN_IN = 6144; /* tile=32 verified up to here     */
-constexpr int INT8_M_TILE_HUGE_ALIGN_IN  = 8192;   /* tile=16 verified up to here     */
-constexpr int INT8_M_TILE_LARGE_K_ROWS   = 32;
-constexpr int INT8_M_TILE_HUGE_K_ROWS    = 16;
-constexpr int INT8_FEATURE_GRAINS_LARGE_K = 30;
+constexpr int I8_ENTRY_BYTES = 64;
+constexpr int I8_ENTRIES_PER_BANK = CBUF_BANK_SIZE / I8_ENTRY_BYTES;
+constexpr int I8_MAX_ROWS = 128;
+// DPU DATA_CUBE_CHANNEL encodes the last channel in 13 bits.
+constexpr int I8_GROUP_N_TILE = 1 << 13;
 
 /* Native output: one row's slot is 4 elements = 16 bytes (int32 or fp32).
  * Native A: one row's slot inside each K/16 block is 16 int8 bytes. */
@@ -72,7 +52,7 @@ int c_panel(const rk_npu_matmul_i8_config& cfg) {
 }
 
 bool valid_config(const rk_npu_matmul_i8_config* cfg) {
-    if (!(cfg && cfg->M > 0 && cfg->N > 0 && cfg->K > 0
+    if (!(cfg && cfg->M > 0 && cfg->N > 0 && cfg->K > 0 && cfg->K <= I8_MAX_WAVE_K
         && (cfg->a_layout == RK_NPU_I8_A_LAYOUT_NORMAL ||
             cfg->a_layout == RK_NPU_I8_A_LAYOUT_NATIVE_K16_M16 || a_panel(*cfg))
         && (cfg->c_layout == RK_NPU_I8_C_LAYOUT_NORMAL_PADDED ||
@@ -83,8 +63,7 @@ bool valid_config(const rk_npu_matmul_i8_config* cfg) {
     if (aw && !(cfg->c_layout == RK_NPU_I8_C_LAYOUT_NATIVE_N4_M4 || cw == aw)) return false;
     if (!aw && cw && !(cfg->a_layout == RK_NPU_I8_A_LAYOUT_NORMAL && cw == 8)) return false;
     const int width = std::max(aw, cw);
-    if (width && cfg->M % width) return false;
-    if (width && cfg->K > 8192) return false;
+    if (width && (cfg->M % width || cfg->K > 8192)) return false;
     // Initial panel envelope deliberately excludes observed large-K failures.
     if ((aw == 8 && cfg->K > 2048) || (aw == 16 && cfg->K > 4096)) return false;
     if (cw && (int64_t)(align_up(cfg->N, 32) / 4 - 1) * cw > 8191) return false;
@@ -112,98 +91,96 @@ rk_npu_matmul_i8_config default_config(int M, int N, int K) {
     return cfg;
 }
 
-int m_tile_for(const Layout& L, const rk_npu_matmul_i8_config& cfg) {
-    if (a_native(cfg)) {
-        /* Native-A feature tiles use a four-bank CBUF budget:
-         * K=1024 -> M=128, K=2048 -> M=64, K=6144 -> M=20, K=8192 -> M=16.
-         * Keep rows 4-aligned once possible; split tiles use the native-A DMA
-         * stride registers below. */
-        if (L.align_in > INT8_M_TILE_HUGE_ALIGN_IN) return 1;
-        int rows = INT8_A_NATIVE_M_TILE_BANKS * CBUF_BANK_SIZE / L.align_in;
-        rows = std::min(INT8_M_TILE_MAX, rows);
-        if (rows >= 4) rows &= ~3;
-        if (c_panel(cfg)) rows = rows / c_panel(cfg) * c_panel(cfg);
-        return std::max(1, rows);
+// A plan describes one physical K wave. All N groups use the same M
+// partition, including the last (possibly single-group) N tile.
+struct I8TilePlan {
+    const rk_npu_matmul_i8_config& config;
+    Layout layout;
+    int m_tile, n_tile, m_tasks, n_groups;
+    int panel;
+    bool native;
+
+    I8TilePlan(const rk_npu_matmul_i8_config& cfg, int requested_n)
+        : config(cfg), layout(gemm_layout(cfg.N, cfg.K)), panel(a_panel(cfg)), native(a_native(cfg)) {
+        const int k = layout.align_in;
+        // One 32-column weight group must fit. A partial final bank needs
+        // streaming headroom: K3840 at 8/4 stalls on the second group.
+        const int group_bytes = k * MIN_CHANNEL_TILE;
+        const int weight_banks = ceil_div(group_bytes, CBUF_BANK_SIZE)
+                               + (group_bytes % CBUF_BANK_SIZE != 0);
+        const int data_budget = std::min(native ? 4 : 8, RK_CBUF_BANKS - weight_banks);
+        // Normal A consumes whole 64-byte entries per row. Panel and native
+        // layouts combine multiple logical rows into one physical row.
+        const int row_bytes = native || panel ? k : align_up(k, I8_ENTRY_BYTES);
+        const int rows = std::min(I8_MAX_ROWS, data_budget * CBUF_BANK_SIZE / row_bytes);
+        const int multiple = native && rows >= 4 ? 4 : std::max({1, panel, c_panel(cfg)});
+        m_tile = rows / multiple * multiple;
+        n_tile = requested_n > 0 && requested_n < layout.align_out
+               ? align_up(requested_n, MIN_CHANNEL_TILE) : layout.align_out;
+        m_tasks = ceil_div(cfg.M, m_tile);
+        n_groups = ceil_div(layout.align_out, n_tile);
     }
 
-    /* TODO(m-tiling): validate the remaining K>6144 boundary and implement
-     * native-A split-tile register updates before raising the K=8192 tile again. */
-    const int rows_by_cbuf = INT8_M_TILE_BANKS * CBUF_BANK_SIZE / L.align_in;  /* int8: 1 byte/elem */
-    /* TODO(m-tiling): tune INT8_M_TILE_MAX by sweeping correctness/perf on the board.
-     * The current 128-row cap keeps PC chains short
-     * without assuming all larger M blocks are safe.  INT8_M_TILE_BANKS is also
-     * intentionally conservative: early tests show maxing out the CBUF data-bank
-     * budget can still submit-fail on very large K.  This can leave performance
-     * on the table and should be revisited after the first correct tiling pass. */
-    int rows = L.align_in > INT8_M_TILE_HUGE_ALIGN_IN ? 1 :
-               L.align_in > INT8_M_TILE_LARGE32_ALIGN_IN ? INT8_M_TILE_HUGE_K_ROWS :
-               L.align_in > INT8_M_TILE_SAFE_ALIGN_IN ? INT8_M_TILE_LARGE_K_ROWS :
-               std::min(INT8_M_TILE_MAX, rows_by_cbuf);
-    const int width = std::max(a_panel(cfg), c_panel(cfg));
-    if (width) rows = rows / width * width;
-    return std::max(1, rows);
-}
-int n_tile_for(const Layout& L, int strategy_n_tile) {
-    if (strategy_n_tile <= 0 || strategy_n_tile >= L.align_out)
-        return L.align_out;
-    return std::max(MIN_CHANNEL_TILE,
-                    align_up(strategy_n_tile, MIN_CHANNEL_TILE));
-}
+    struct Cbuf {
+        int entries;
+        int data_banks;
+        int feature_grains;
+    };
 
-int feature_grains_for(int tile_m, int input_row_bytes) {
-    if (input_row_bytes > INT8_M_TILE_SAFE_ALIGN_IN && tile_m >= INT8_M_TILE_HUGE_K_ROWS)
-        return INT8_FEATURE_GRAINS_LARGE_K;
+    Cbuf cbuf(int m) const {
+        const int width = native ? m : std::max(1, panel);
+        const int height = m / width;
+        const int entries = ceil_div(width * layout.align_in, I8_ENTRY_BYTES);
+        // The whole tile fits. Preload its actual height, including short
+        // tails. The two-bank heuristic can start before all rows are ready.
+        return {entries, ceil_div(height * entries, I8_ENTRIES_PER_BANK), std::max(height, 2)};
+    }
 
-    /* For narrow K the m+1 grain count is known-good. For wider K, cap
-     * CNA_CONV_CON2 by roughly the number of rows that fit in two
-     * CBUF banks: M=128,K=1024 uses feature_grains=64, not 129. */
-    int two_bank_rows = (ceil_div(2 * CBUF_BANK_SIZE, input_row_bytes) + 1) & ~1;
-    return std::max(1, std::min(tile_m + 1, two_bank_rows));
-}
+    rk_npu_matmul_sizes sizes() const {
+        rk_npu_matmul_sizes sz{};
+        const int m = config.M;
+        sz.num_tasks = m_tasks * n_groups;
+        sz.input_bytes = uint64_t(m) * layout.align_in;
+        sz.weight_bytes = uint64_t(layout.align_out) * layout.align_in;
+        sz.output_bytes = std::max<uint64_t>(uint64_t(m) * layout.align_out * 4, 256);
+        sz.regcmd_bytes = uint64_t(sz.num_tasks) * align_up(I8_BODY_REGS + 4, 2) * 8;
+        sz.task_bytes = uint64_t(sz.num_tasks) * sizeof(rknpu_task);
+        return sz;
+    }
+};
 
 /* One task's body: matmul as a fused 1x1 conv, with explicit DCOMP state. */
-void make_gemm_regs(std::vector<uint64_t>& v, int m, int full_M, int full_N, int tile_N, int K,
+void make_gemm_regs(std::vector<uint64_t>& v, const I8TilePlan& plan, int m, int tile_N,
                     uint64_t in_dma, uint64_t wt_dma, uint64_t out_dma,
-                    const rk_npu_matmul_i8_config& cfg, bool full_dcomp_state = true) {
-    Layout fullL = gemm_layout(full_N, K);
-    const int align_in = fullL.align_in;
-    const int align_out = std::max(MIN_CHANNEL_TILE, align_up(tile_N, MIN_CHANNEL_TILE));
-    const int input_row_bytes = align_in;             /* int8 */
-    const int aw = a_panel(cfg), cw = c_panel(cfg);
-    const int feature_grains = aw
-                             ? std::max(1, std::min(m / aw + 1,
-                               (ceil_div(2 * CBUF_BANK_SIZE, aw * align_in) + 1) & ~1))
-                             : a_native(cfg)
-                             ? 2 : feature_grains_for(m, input_row_bytes);
-    const int data_banks = std::min(
-        std::max(ceil_div(m * input_row_bytes, CBUF_BANK_SIZE), 1),
-        RK_CBUF_BANKS - 1);
-    int line_stride = std::max(1, align_up(K, MIN_CHANNEL_TILE) / 16);
+                    bool full_dcomp_state = true) {
+    const auto& cfg = plan.config;
+    const int full_M = cfg.M;
+    const int align_in = plan.layout.align_in;
+    const int align_out = tile_N;
+    const int aw = plan.panel, cw = c_panel(cfg);
+    const auto cbuf = plan.cbuf(m);
+    const int line_stride = align_in / 16;
     /* DPU row notch is the fp32 row stride in 4-element atomics minus one.
      * The old RK_LINE_STRIDE_GROUP_CAP clamp happened to work for one-row
      * tasks, but corrupts multi-row M tiles once N exceeds 416. The row-major
      * stride gives N=1024 -> notch 0xff and N=8192 -> notch 0x7ff. */
-    const int notch_val = fullL.align_out / 4 - 1;
+    const int notch_val = plan.layout.align_out / 4 - 1;
 
-    const bool a_native_split_m = a_native(cfg) && m < full_M;
-    const uint32_t cna_conv1 = a_native(cfg) ? (a_native_split_m ? (1u << 29) : 0u) : (1u << 29);
-    const uint32_t cna_conv2 = (uint32_t)feature_grains << 4;
+    const bool a_native_split_m = plan.native && m < full_M;
+    const uint32_t cna_conv1 = plan.native ? (a_native_split_m ? (1u << 29) : 0u) : (1u << 29);
+    const uint32_t cna_conv2 = (uint32_t)cbuf.feature_grains << 4;
     const uint32_t data_size0 = aw ? ((uint32_t)aw << 16) | (uint32_t)(m / aw)
-                                  : a_native(cfg) ? (((uint32_t)m << 16) | 1u) : ((1u << 16) | (uint32_t)m);
-    const uint32_t data_size2 = aw ? (uint32_t)aw : a_native(cfg) ? (uint32_t)m : 1u;
-    const uint32_t cbuf1_auto = aw ? (uint32_t)ceil_div(aw * align_in, INT8_CBUF_ENTRY_VALUES)
-                                 : a_native(cfg) ? (uint32_t)ceil_div(m * align_in, INT8_CBUF_ENTRY_VALUES)
-                                             : (uint32_t)ceil_div(align_in, INT8_CBUF_ENTRY_VALUES);
-    const uint32_t cbuf1 = cbuf1_auto;
+                                  : plan.native ? (((uint32_t)m << 16) | 1u) : ((1u << 16) | (uint32_t)m);
+    const uint32_t data_size2 = aw ? (uint32_t)aw : plan.native ? (uint32_t)m : 1u;
     const uint32_t dma_con1 = aw ? (uint32_t)(aw * align_in / 16)
-                                 : a_native(cfg) ? (a_native_split_m ? (uint32_t)full_M : 0x200u)
+                                 : plan.native ? (a_native_split_m ? (uint32_t)full_M : 0x200u)
                                            : (uint32_t)line_stride;
-    const uint32_t dma_con2 = a_native(cfg) ? (a_native_split_m ? (uint32_t)(full_M - m)
+    const uint32_t dma_con2 = plan.native ? (a_native_split_m ? (uint32_t)(full_M - m)
                                                                : (0x10000000u - (uint32_t)full_M * 3u))
                                            : 0u;
     const uint32_t dma_con0 = (15u << 16) | 15u;
     const uint32_t core_size0 = aw ? ((uint32_t)(m / aw - 1) << 16) | (uint32_t)(aw - 1)
-                                   : a_native(cfg) ? (uint32_t)(m - 1) : ((uint32_t)(m - 1) << 16);
+                                   : plan.native ? (uint32_t)(m - 1) : ((uint32_t)(m - 1) << 16);
 
     const uint32_t dst_surf_stride = cw ? cw * 16u : c_native(cfg) ? (uint32_t)(full_M * NATIVE_ROW_BYTES) : (1u << 4);
     const uint32_t dst_w = cw ? cw - 1u : c_native(cfg) ? (uint32_t)(m - 1) : 0u;
@@ -228,11 +205,11 @@ void make_gemm_regs(std::vector<uint64_t>& v, int m, int full_M, int full_N, int
     v.push_back(E(T_CNA,  R_CNA_DATA_SIZE1, ((uint32_t)(align_in-1)<<16)|align_in));
     v.push_back(E(T_CNA,  R_CNA_DATA_SIZE2, data_size2));
     v.push_back(E(T_CNA,  R_CNA_DATA_SIZE3, (uint32_t)m));
-    v.push_back(E(T_CNA,  R_CNA_WEIGHT_SIZE0, (uint32_t)input_row_bytes*align_out));
-    v.push_back(E(T_CNA,  R_CNA_WEIGHT_SIZE1, input_row_bytes));
+    v.push_back(E(T_CNA,  R_CNA_WEIGHT_SIZE0, (uint32_t)align_in*align_out));
+    v.push_back(E(T_CNA,  R_CNA_WEIGHT_SIZE1, align_in));
     v.push_back(E(T_CNA,  R_CNA_WEIGHT_SIZE2, (1u<<24)|(1u<<16)|align_out));
-    v.push_back(E(T_CNA,  R_CNA_CBUF_CON0, ((uint32_t)(RK_CBUF_BANKS-data_banks)<<4)|data_banks));
-    v.push_back(E(T_CNA,  R_CNA_CBUF_CON1, cbuf1));
+    v.push_back(E(T_CNA,  R_CNA_CBUF_CON0, ((uint32_t)(RK_CBUF_BANKS-cbuf.data_banks)<<4)|cbuf.data_banks));
+    v.push_back(E(T_CNA,  R_CNA_CBUF_CON1, cbuf.entries));
     v.push_back(E(T_CNA,  R_CNA_CVT_CON0, (1<<3)|(1<<1)|1));
     v.push_back(E(T_CNA,  R_CNA_CVT_CON1, (1u<<16)));
     v.push_back(E(T_CNA,  R_CNA_CVT_CON2, (1u<<16)));
@@ -274,7 +251,7 @@ void make_gemm_regs(std::vector<uint64_t>& v, int m, int full_M, int full_N, int
 }
 
 struct BuildMeta {
-    int num_tasks, input_row_bytes, row_stride_bytes;
+    int num_tasks, input_row_bytes, row_stride_bytes, n_tile;
     uint64_t output_bytes;
     std::vector<int> base, body_size, start;
     std::vector<uint64_t> input_off, weight_off, output_off;
@@ -285,24 +262,14 @@ int build_regcmd(const rk_npu_matmul_i8_config& cfg,
                  rk_npu_mem* regcmd, rk_npu_mem* task, BuildMeta* meta,
                  int batch_count = 1, int strategy_n_tile = 0) {
     if (batch_count <= 0) return RK_NPU_ERR_PARAM;
-    const int M = cfg.M, N = cfg.N, K = cfg.K;
-    Layout L = gemm_layout(N, K);
+    const I8TilePlan plan(cfg, strategy_n_tile);
+    const auto& L = plan.layout;
+    const int M = cfg.M, m_tile = plan.m_tile, n_tile = plan.n_tile;
+    const auto sz = plan.sizes();
     meta->input_row_bytes  = L.align_in;
-    meta->row_stride_bytes = L.align_out * 4;        /* fp32 */
-    const int m_tile = m_tile_for(L, cfg);
-    const int n_tile = n_tile_for(L, strategy_n_tile);
-    const int tasks_per_batch = ceil_div(M, m_tile);
-    const int n_tasks = ceil_div(L.align_out, n_tile);
-    meta->num_tasks = tasks_per_batch * n_tasks * batch_count;
-
-    rk_npu_matmul_sizes sz{};
-    const int body = I8_BODY_REGS;
-    const int per_task_qwords = align_up(body + 4, 2);
-    sz.input_bytes = (uint64_t)M * L.align_in;
-    sz.weight_bytes = (uint64_t)L.align_out * L.align_in;
-    sz.output_bytes = std::max<uint64_t>((uint64_t)M * L.align_out * 4, 256);
-    sz.regcmd_bytes = (uint64_t)(tasks_per_batch * n_tasks) * per_task_qwords * 8;
-    sz.task_bytes = (uint64_t)(tasks_per_batch * n_tasks) * sizeof(rknpu_task);
+    meta->row_stride_bytes = L.align_out * 4;
+    meta->n_tile = n_tile;
+    meta->num_tasks = sz.num_tasks * batch_count;
     meta->output_bytes = sz.output_bytes * (uint64_t)batch_count;
     if (regcmd->size < sz.regcmd_bytes * (uint64_t)batch_count ||
         task->size < sz.task_bytes * (uint64_t)batch_count) return RK_NPU_ERR_NOMEM;
@@ -341,11 +308,10 @@ int build_regcmd(const rk_npu_matmul_i8_config& cfg,
                                      + (uint64_t)start * (c_native(cfg) ? NATIVE_ROW_BYTES
                                                                         : meta->row_stride_bytes);
 
-                make_gemm_regs(bodies[ti], tile_m, M, N, tile_n, K,
+                make_gemm_regs(bodies[ti], plan, tile_m, tile_n,
                                in_dma  + meta->input_off[ti],
                                wt_dma  + meta->weight_off[ti],
-                               out_dma + meta->output_off[ti],
-                               cfg);
+                               out_dma + meta->output_off[ti]);
                 meta->base[ti] = off;
                 meta->body_size[ti] = (int)bodies[ti].size();
                 meta->start[ti] = start;
@@ -359,6 +325,17 @@ int build_regcmd(const rk_npu_matmul_i8_config& cfg,
 }
 
 } /* anonymous namespace */
+
+size_t rknpu2_matmul_open::detail::i8_group_task_bound(
+        int k, int n, bool native, size_t rows, size_t jobs) {
+    auto cfg = default_config(I8_MAX_ROWS, n, k);
+    if (native) cfg.a_layout = RK_NPU_I8_A_LAYOUT_NATIVE_K16_M16;
+    cfg.c_layout = RK_NPU_I8_C_LAYOUT_NATIVE_N4_M4;
+    const I8TilePlan plan(cfg, I8_GROUP_N_TILE);
+    // One initial task per job, then one more for each full tile of
+    // additional rows. Splitting N repeats this partition for every group.
+    return (jobs + (rows - jobs) / plan.m_tile) * plan.n_groups;
+}
 
 int rknpu2_matmul_open::detail::build_i8_group(const std::vector<I8GroupItem>& items,
                           rk_npu_mem* regcmd, rk_npu_mem* task,
@@ -383,31 +360,29 @@ int rknpu2_matmul_open::detail::build_i8_group(const std::vector<I8GroupItem>& i
                     return RK_NPU_ERR_DOMAIN;
             }
             const auto& cfg = *item.cfg;
-            const auto layout = gemm_layout(cfg.N, cfg.K);
-            const uint64_t input_bytes = uint64_t(cfg.M) * layout.align_in;
-            const uint64_t weight_bytes = uint64_t(layout.align_in) * layout.align_out;
-            const uint64_t output_bytes = std::max<uint64_t>(256,
-                uint64_t(cfg.M) * layout.align_out * 4);
-            if (item.input->size < input_bytes || item.weight->size < weight_bytes ||
-                item.output->size < output_bytes) return RK_NPU_ERR_NOMEM;
+            const I8TilePlan plan(cfg, I8_GROUP_N_TILE);
+            const auto& layout = plan.layout;
+            const auto sz = plan.sizes();
+            if (item.input->size < sz.input_bytes || item.weight->size < sz.weight_bytes ||
+                item.output->size < sz.output_bytes) return RK_NPU_ERR_NOMEM;
             if ((item.input->dma_addr | item.weight->dma_addr |
                  item.output->dma_addr) & 15) return RK_NPU_ERR_PARAM;
-            const int mt = m_tile_for(layout, cfg), nt = n_tile_for(layout, 0);
+            const int mt = plan.m_tile, nt = plan.n_tile;
             for (int n = 0; n < layout.align_out; n += nt) {
                 for (int m = 0; m < cfg.M; m += mt) {
                     bodies[core].emplace_back();
                     auto& body = bodies[core].back();
                     // Raw-only grouped callers reserve 64 qwords/task. Keep
                     // explicit CTRL disable but omit unused AMOUNT registers.
-                    make_gemm_regs(body, std::min(mt, cfg.M-m), cfg.M, cfg.N,
-                        std::min(nt, layout.align_out-n), cfg.K,
+                    make_gemm_regs(body, plan, std::min(mt, cfg.M-m),
+                        std::min(nt, layout.align_out-n),
                         item.input->dma_addr + uint64_t(m) *
                             (a_native(cfg) ? 16 : layout.align_in),
                         item.weight->dma_addr + uint64_t(n) * layout.align_in,
                         item.output->dma_addr + (c_native(cfg)
                             ? uint64_t(n)*cfg.M*4 + uint64_t(m)*16
                             : uint64_t(m)*layout.align_out*4 + uint64_t(n)*
-                              (c_panel(cfg) ? c_panel(cfg) : 1)*4), cfg, false);
+                              (c_panel(cfg) ? c_panel(cfg) : 1)*4), false);
                     bases[core].push_back(qwords);
                     qwords += align_up(int(body.size()) + 4, 2);
                     ++tasks;
@@ -443,22 +418,7 @@ int rknpu2_matmul_open::detail::query_i8(const rk_npu_matmul_i8_config* cfg, rk_
 int rknpu2_matmul_open::detail::query_i8_n_tiled(const rk_npu_matmul_i8_config* cfg, int strategy_n_tile,
                             rk_npu_matmul_sizes* out) {
     if (!valid_config(cfg) || !out) return RK_NPU_ERR_PARAM;
-    Layout L = gemm_layout(cfg->N, cfg->K);
-    int m_tile = m_tile_for(L, *cfg);
-    int n_tile = n_tile_for(L, strategy_n_tile);
-    int num_tasks = ceil_div(cfg->M, m_tile) * ceil_div(L.align_out, n_tile);
-
-    const int body = I8_BODY_REGS;
-    const int per_task_qwords = align_up(body + 4, 2);
-
-    out->input_bytes   = (uint64_t)cfg->M * L.align_in;
-    out->weight_bytes  = (uint64_t)L.align_out * L.align_in;
-    out->operand_bytes = 0;                                  /* int8 matmul has no fused operand */
-    uint64_t out_b     = (uint64_t)cfg->M * L.align_out * 4;
-    out->output_bytes  = out_b < 256 ? 256 : out_b;
-    out->regcmd_bytes  = (uint64_t)num_tasks * per_task_qwords * 8;
-    out->task_bytes    = (uint64_t)num_tasks * sizeof(rknpu_task);
-    out->num_tasks     = num_tasks;
+    *out = I8TilePlan(*cfg, strategy_n_tile).sizes();
     return RK_NPU_OK;
 }
 
@@ -666,7 +626,7 @@ rk_npu_matmul_i8_plan* prepare_i8_impl(rk_npu_iommu_domain* domain,
     p->num_tasks       = meta.num_tasks;
     p->input_row_bytes = meta.input_row_bytes;
     p->row_stride_bytes= meta.row_stride_bytes;
-    p->n_tile          = n_tile_for(gemm_layout(cfg->N, cfg->K), strategy_n_tile);
+    p->n_tile          = meta.n_tile;
     p->output_bytes    = meta.output_bytes;
     p->task_obj_addr   = p->task.obj_addr;
     p->cmd             = (uint64_t*)p->regcmd.vaddr;
@@ -767,10 +727,8 @@ int bind_i8_core_mask_n_split_io(rk_npu_matmul_i8_plan* plan,
     if (output->size < plan->output_bytes) return RK_NPU_ERR_NOMEM;
 
     const Layout L = gemm_layout(plan->cfg.N, plan->cfg.K);
-    const int m_tile = m_tile_for(L, plan->cfg);
-    const int n_tile = plan->n_tile;
-    const int m_tasks = ceil_div(plan->cfg.M, m_tile);
-    const int n_groups = ceil_div(L.align_out, n_tile);
+    const int n_groups = ceil_div(L.align_out, plan->n_tile);
+    const int m_tasks = plan->num_tasks / n_groups;
     if (n_groups < core_count || m_tasks * n_groups != plan->num_tasks)
         return RK_NPU_ERR_PARAM;
 

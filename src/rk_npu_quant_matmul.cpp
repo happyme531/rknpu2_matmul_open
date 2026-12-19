@@ -7,7 +7,8 @@
 #include "rk_npu_internal.h"
 #include "rk_npu_kn_plan.h"
 #include "rk_npu_dcomp.h"
-#include "rk_npu_moe_regs.h"
+#include "rk_npu_half_bits.h"
+#include "rk_npu_i8_reference.h"
 
 #include <algorithm>
 #include <atomic>
@@ -22,7 +23,9 @@
 #include <fstream>
 #include <iomanip>
 #include <locale>
+#include <map>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <omp.h>
 #include <pthread.h>
@@ -52,7 +55,7 @@ constexpr uint64_t AUTOTUNE_SEED = 0x726b6e70755f6938ull;
 constexpr uint32_t AUTOTUNE_CACHE_FORMAT_VERSION = 2;
 /* TODO(tuning-cache-revision): bump whenever candidate generation, validation,
  * production pipeline behavior, or CPU kernels change strategy selection. */
-constexpr uint32_t AUTOTUNE_CACHE_TUNING_REVISION = 6; // shared conservative K-partition policy
+constexpr uint32_t AUTOTUNE_CACHE_TUNING_REVISION = 7; // CBUF planner and independent CPU reference
 constexpr const char* AUTOTUNE_CACHE_MAGIC = "rk_npu_matmul_tuning_cache_v2";
 
 double us_since(Clock::time_point t0) {
@@ -76,8 +79,8 @@ bool valid_config(const rk_npu_matmul_autotune_config* cfg) {
     return cfg && cfg->M > 0 && cfg->N > 0 && cfg->K > 0 &&
            (cfg->allowed_npu_core_mask & ~7u) == 0 &&
            cfg->warmup >= 0 && cfg->loops > 0 && cfg->repeats > 0 &&
-           cfg->timeout_ms > 0 && cfg->required_k_tile >= 0 &&
-           cfg->required_k_tile <= cfg->K;
+           cfg->timeout_ms > 0 &&
+           (!cfg->required_k_tile || valid_i8_partition(cfg->K, cfg->required_k_tile));
 }
 
 bool valid_family_config(const rk_npu_matmul_family_autotune_config* cfg) {
@@ -144,9 +147,12 @@ uint32_t execution_mode(rk_npu_matmul_op_kind kind) {
            (dequant ? 2u : 0u);
 }
 
+bool supported_shape(rk_npu_matmul_op_kind kind, int m, int k) {
+    return !(execution_mode(kind) & 1u) || rknpu2_matmul_open::detail::supports_i8_reduction(m, k);
+}
+
 bool valid_weight_config(const rk_npu_matmul_weight_config* config) {
-    return config && config->K > 0 && config->N > 0 &&
-           config->k_tile > 0 && config->k_tile <= config->K;
+    return config && config->N > 0 && valid_i8_partition(config->K, config->k_tile);
 }
 
 
@@ -154,7 +160,7 @@ bool valid_strategy(const rk_npu_matmul_strategy* s,
                     rk_npu_matmul_op_kind expected) {
     if (!s || !supported_op_kind(expected) || s->op_kind != expected ||
         s->M <= 0 || s->N <= 0 || s->K <= 0 ||
-        s->k_tile <= 0 || s->k_tile > s->K || s->n_tile <= 0 ||
+        !valid_i8_partition(s->K, s->k_tile) || s->n_tile <= 0 ||
         s->n_tile > N_TILE_SAFE_MAX ||
         (s->a_layout < RK_NPU_MATMUL_A_LAYOUT_NORMAL ||
          s->a_layout > RK_NPU_MATMUL_A_LAYOUT_PANEL16) ||
@@ -201,7 +207,8 @@ bool make_cache_key(rk_npu_ctx* ctx,
                     const rk_npu_matmul_autotune_config* cfg,
                     rk_npu_matmul_op_kind kind,
                     AutotuneCacheKey& key) {
-    if (!ctx || !valid_config(cfg) || !supported_op_kind(kind)) return false;
+    if (!ctx || !valid_config(cfg) || !supported_op_kind(kind) ||
+        !supported_shape(kind, cfg->M, cfg->K)) return false;
     key.driver_version = ctx->driver_version;
     // Serialize and hash the backend along with the tuning revision, including
     // explicit cache paths. CPU/reduce/dequant never reuse each other's scores.
@@ -364,6 +371,28 @@ int k_knee(int M) {
         (8 * CBUF_BANK_SIZE / rows / MIN_CHANNEL_TILE) * MIN_CHANNEL_TILE);
 }
 
+// Use both sides of the 64/128-row CBUF transition, and try to
+// eliminate short final waves at the lowest feasible wave counts.
+rk_npu_matmul_k_partitions shared_partitions(int M, int K) {
+    const int middle = k_knee(64);
+    const int waves = 1 + (K - 1) / middle;
+    // If the full reduction fits, it is already a candidate. Keep the
+    // balanced two-wave alternative (e.g. 4864 + 4864 for K9728).
+    const int split = std::max(2, 1 + (K - 1) / I8_MAX_WAVE_K);
+    auto balanced = [K](int count) {
+        return align_up(1 + (K - 1) / count, MIN_CHANNEL_TILE);
+    };
+    rk_npu_matmul_k_partitions out{};
+    for (int tile : {M <= 4 ? I8_MAX_WAVE_K : middle, M <= 4 ? middle : I8_MAX_WAVE_K,
+                     k_knee(128), waves > 1 ? balanced(split) : middle, balanced(waves),
+                     waves > 1 ? balanced(waves + 1) : middle}) {
+        tile = std::min(K, tile);
+        if (std::find(out.tiles, out.tiles + out.count, tile) == out.tiles + out.count)
+            out.tiles[out.count++] = tile;
+    }
+    return out;
+}
+
 std::vector<int> k_candidates(int M, int K) {
     const int knee = k_knee(M);
     constexpr int numerators[] = {2, 3, 4, 5, 6, 8};
@@ -372,10 +401,10 @@ std::vector<int> k_candidates(int M, int K) {
         int k = (knee * num + 2) / 4;
         k = std::max(MIN_CHANNEL_TILE,
                      (k / MIN_CHANNEL_TILE) * MIN_CHANNEL_TILE);
-        if (k <= K) values.insert(k);
+        if (valid_i8_partition(K, k)) values.insert(k);
     }
-    if (K <= 2 * knee) values.insert(K);
-    if (values.empty()) values.insert(K);
+    const auto shared = shared_partitions(M, K);
+    values.insert(shared.tiles, shared.tiles + shared.count);
     return std::vector<int>(values.begin(), values.end());
 }
 
@@ -432,19 +461,6 @@ void fill_topology(rk_npu_matmul_strategy& s,
     s.npu_core_mask = npu_mask;
 }
 
-uint16_t float_to_half(float f) {
-    uint32_t x;
-    std::memcpy(&x, &f, sizeof(x));
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    int exp = (int)((x >> 23) & 0xffu) - 127 + 15;
-    uint32_t man = x & 0x7fffffu;
-    if (exp <= 0) return (uint16_t)sign;
-    if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
-    uint32_t half = sign | ((uint32_t)exp << 10) | (man >> 13);
-    if (man & 0x1000u) ++half;
-    return (uint16_t)half;
-}
-
 struct DeterministicRng {
     uint64_t state = AUTOTUNE_SEED;
     uint32_t next_u32() {
@@ -481,7 +497,7 @@ TuneData make_tune_data(rk_npu_matmul_op_kind kind, int M, int N, int K) {
     }
     if (traits.input == HostDType::F16) {
         d.A_f16.resize((size_t)M * K);
-        for (uint16_t& x : d.A_f16) x = float_to_half(rng.next_finite());
+        for (uint16_t& x : d.A_f16) x = rknpu2_matmul_open::bits::float_to_half(rng.next_finite());
     } else {
         d.A_f32.resize((size_t)M * K);
         for (float& x : d.A_f32) x = rng.next_finite();
@@ -492,6 +508,27 @@ TuneData make_tune_data(rk_npu_matmul_op_kind kind, int M, int N, int K) {
     d.a_scale.resize((size_t)M);
     for (int m = 0; m < M; ++m)
         d.a_scale[(size_t)m] = 0.005f + (float)(rng.next_u32() % 301u) * 0.00005f;
+
+    // Build the oracle codes from logical rows before any K partition or
+    // device layout exists. Keep the reciprocal and ties-away contract.
+    d.A_i8.resize(size_t(M) * K);
+    for (int m = 0; m < M; ++m) {
+        const size_t base = size_t(m) * K;
+        auto value = [&](int k) {
+            return traits.input == HostDType::F16
+                ? rknpu2_matmul_open::bits::half_to_float(d.A_f16[base + k])
+                : d.A_f32[base + k];
+        };
+        if (traits.quant == QuantKind::Dynamic) {
+            float peak = 0;
+            for (int k = 0; k < K; ++k)
+                peak = std::max(peak, std::fabs(value(k)));
+            d.a_scale[m] = peak > 0 ? peak / 127.f : 1.f;
+        }
+        const float inv = 1.f / d.a_scale[m];
+        for (int k = 0; k < K; ++k)
+            d.A_i8[base + k] = int8_t(std::clamp(std::round(value(k) * inv), -127.f, 127.f));
+    }
     return d;
 }
 
@@ -1101,8 +1138,39 @@ struct TuneOutput {
     std::vector<int32_t> i32;
     std::vector<uint16_t> f16;
     std::vector<float> f32;
-    explicit TuneOutput(size_t size) : i32(size), f16(size), f32(size) {}
+    TuneOutput(size_t size, HostDType output, bool reference = false)
+        : i32(reference || output == HostDType::I32 ? size : 0),
+          f16(output == HostDType::F16 ? size : 0),
+          f32(output == HostDType::F32 ? size : 0) {}
 };
+
+// Always compare all integer products as well as the typed pipeline output.
+// The CPU reference never submits an unverified NPU anchor.
+TuneOutput tune_reference(const TuneData& data, rk_npu_matmul_op_kind kind,
+                          int M, int N, int K, int threads) {
+    const auto type = op_traits(kind).output;
+    TuneOutput out(size_t(M) * N, type, true);
+    rknpu2_matmul_open::tune::i8_reference(M, N, K, data.A_i8.data(), data.B_i8.data(),
+                                          out.i32.data(), threads);
+    if (type == HostDType::I32) return out;
+
+    using namespace rknpu2_matmul_open::bits;
+    const bool half_scales = (execution_mode(kind) & 2u) != 0;
+    auto scale = [half_scales](float s) {
+        return half_scales ? half_to_float(float_to_half(s)) : s;
+    };
+#pragma omp parallel for num_threads(threads) schedule(static)
+    for (int m = 0; m < M; ++m) {
+        const float sa = scale(data.a_scale[m]);
+        for (int n = 0; n < N; ++n) {
+            const size_t i = size_t(m) * N + n;
+            const float value = float(out.i32[i]) * sa * scale(data.w_scale[n]);
+            if (type == HostDType::F16) out.f16[i] = float_to_half(value);
+            else out.f32[i] = value;
+        }
+    }
+    return out;
+}
 
 bool same_tune_output(rk_npu_matmul_op_kind kind, const TuneOutput &expected,
                       const TuneOutput &actual) {
@@ -1125,41 +1193,27 @@ bool same_tune_output(rk_npu_matmul_op_kind kind, const TuneOutput &expected,
     return true;
 }
 
-// Online tuning uses conservative large K waves: avoid (3072,4096), and use
-// 1024-aligned tiles when splitting with tiles above 2048. This is a tuning
-// policy, not a complete silicon safety formula.
-bool tune_k_partition_safe(int M, int K, int kt) {
-    if (M <= 4)
-        return true;
-    if (K > kt && kt > 2048 && align_up(kt, MIN_CHANNEL_TILE) % 1024)
-        return false;
-    for (int k0 = 0; k0 < K; k0 += kt) {
-        const int k = align_up(std::min(kt, K - k0), MIN_CHANNEL_TILE);
-        if (k > 3072 && k < 4096)
-            return false;
-    }
-    return true;
-}
+// All partitions of one (kind, M, N, K) use the same logical tensors.
+struct Calibration {
+    TuneData data;
+    TuneOutput expected;
+    Calibration(rk_npu_matmul_op_kind kind, int m, int n, int k, int threads)
+        : data(make_tune_data(kind, m, n, k)), expected(tune_reference(data, kind, m, n, k, threads)) {}
+};
 
-int autotune_impl(rk_npu_ctx *ctx, const rk_npu_matmul_autotune_config *cfg,
-                  rk_npu_matmul_op_kind kind, rk_npu_matmul_strategy *fastest,
-                  rk_npu_matmul_strategy *stable) {
-    if (!ctx || !valid_config(cfg) || (!fastest && !stable))
-        return RK_NPU_ERR_PARAM;
-    std::unique_ptr<rk_npu_iommu_domain, decltype(&rk_npu_iommu_domain_free)> domain(
-        rk_npu_iommu_domain_create(ctx, 0), rk_npu_iommu_domain_free);
-    if (!domain)
-        return RK_NPU_ERR_DOMAIN;
-    const uint32_t npu_mask =
-        fixed_npu_mask(cfg->allowed_npu_core_mask ? cfg->allowed_npu_core_mask : 7u, cfg->N);
-    uint64_t allowed_cpu =
-        (cfg->allowed_cpu_core_mask ? cfg->allowed_cpu_core_mask : process_cpu_mask()) &
-        process_cpu_mask();
-    const auto cpu_order = preferred_cpus(allowed_cpu);
-    const int cpu_count = std::min(4, (int)cpu_order.size());
-    const uint64_t cpu_mask = first_cpu_mask(cpu_order, cpu_count);
-    if (!npu_mask || !cpu_count)
-        return RK_NPU_ERR_PARAM;
+// Unsupported layouts are routine skips. Keep a concrete error from a
+// feasible candidate if no plan can be prepared.
+struct SearchFailure {
+    int code = RK_NPU_ERR_PARAM;
+    void record(int rc) {
+        if (code == RK_NPU_ERR_PARAM && rc != RK_NPU_OK) code = rc;
+    }
+};
+
+int search_partitions(rk_npu_iommu_domain* domain, const rk_npu_matmul_autotune_config* cfg,
+                      rk_npu_matmul_op_kind kind, uint32_t npu_mask, uint64_t cpu_mask,
+                      int cpu_count, std::optional<Calibration>& calibration,
+                      rk_npu_matmul_strategy* fastest, rk_npu_matmul_strategy* stable) {
     const int cores = __builtin_popcount(npu_mask);
     const int align_n = std::max(MIN_CHANNEL_TILE, align_up(cfg->N, MIN_CHANNEL_TILE));
     const int safe_groups = std::max(1, ceil_div(align_n, N_TILE_SAFE_MAX));
@@ -1171,81 +1225,26 @@ int autotune_impl(rk_npu_ctx *ctx, const rk_npu_matmul_autotune_config *cfg,
     }
     if (n_tiles.empty())
         return RK_NPU_ERR_PARAM;
-    const TuneData data = make_tune_data(kind, cfg->M, cfg->N, cfg->K);
-    // Honor the caller's packed-weight partition, including the exact anchor.
-    // Otherwise start from a <=2048 K wave instead of the unsafe full-K knee.
-    const int anchor_kt =
-        cfg->required_k_tile > 0 ? cfg->required_k_tile : std::min({cfg->K, k_knee(cfg->M), 2048});
-    if (!tune_k_partition_safe(cfg->M, cfg->K, anchor_kt))
-        return RK_NPU_ERR_PARAM;
-    rk_npu_matmul_strategy anchor_s{};
-    fill_topology(anchor_s, kind, cfg->M, cfg->N, cfg->K, anchor_kt, *n_tiles.rbegin(), npu_mask,
-                  RK_NPU_MATMUL_A_LAYOUT_NORMAL);
-    anchor_s.cpu_threads = cpu_count;
-    anchor_s.cpu_core_mask = cpu_mask;
-    rknpu2_matmul_open::detail::I8KnPlan anchor;
-    rknpu2_matmul_open::detail::I8KnWeights anchor_weights;
-    int rc = anchor.prepare(domain.get(), plan_config(anchor_s, cfg->timeout_ms));
-    if (rc == RK_NPU_OK)
-        rc = anchor_weights.prepare(domain.get(), weight_config(anchor_s), data.B_i8.data());
-    std::vector<int32_t> exact_reference;
-    if (rc == RK_NPU_OK)
-        rc = run_collect_exact(anchor, anchor_weights, kind, data, exact_reference);
-    if (rc != RK_NPU_OK)
-        return rc;
-    TuneOutput expected((size_t)cfg->M * cfg->N);
-    {
-        SingleRunner reference_runner(&anchor, kind, cpu_mask, cpu_count);
-        rc = reference_runner.start();
-        if (rc == RK_NPU_OK)
-            rc = run_tune_job(reference_runner, anchor_weights, data, expected.i32.data(),
-                              expected.f16.data(), expected.f32.data(), nullptr);
-        if (rc != RK_NPU_OK)
-            return rc;
+    if (!calibration) {
+        if (cfg->verbose)
+            std::fprintf(stderr, "autotune: CPU reference M=%d N=%d K=%d cpu=0x%llx/%d\n",
+                         cfg->M, cfg->N, cfg->K, (unsigned long long)cpu_mask, cpu_count);
+        calibration.emplace(kind, cfg->M, cfg->N, cfg->K, cpu_count);
     }
-    if (kind == RK_NPU_MATMUL_I8I8I32 && !equal_i32(exact_reference, expected.i32))
-        return RK_NPU_ERR_PARAM;
-    if (anchor.config().npu_dequant) {
-        // Independent CPU oracle for the explicitly selected FP16-scale
-        // contract. Never validate DPU dequant solely against another DPU run.
-        try {
-            const float* a_scale = op_traits(kind).quant == QuantKind::Dynamic
-                                 ? anchor.a_scale() : data.a_scale.data();
-            for (int m = 0; m < cfg->M; ++m) {
-                const float sa = rknpu2_matmul_open::moe::half_value(
-                    rknpu2_matmul_open::moe::half_bits(a_scale[m]));
-                for (int n = 0; n < cfg->N; ++n) {
-                    const float sw = rknpu2_matmul_open::moe::half_value(
-                        rknpu2_matmul_open::moe::half_bits(data.w_scale[n]));
-                    const size_t i = size_t(m) * cfg->N + n;
-                    const float value = (float(exact_reference[i]) * sa) * sw;
-                    expected.f32[i] = value;
-#if defined(__aarch64__)
-                    const __fp16 half = value;
-#else
-                    const _Float16 half = value;
-#endif
-                    std::memcpy(&expected.f16[i], &half, 2);
-                }
-            }
-        } catch (const std::exception&) { return RK_NPU_ERR_PARAM; }
-    }
-    if (cfg->verbose)
-        std::fprintf(stderr, "autotune: fixed npu=0x%x cpu=0x%llx/%d anchor Kt=%d Nt=%d\n",
-                     npu_mask, (unsigned long long)cpu_mask, cpu_count, anchor_kt, anchor_s.n_tile);
-    auto k_tiles = cfg->required_k_tile > 0 ? std::vector<int>{cfg->required_k_tile}
-                                            : k_candidates(cfg->M, cfg->K);
-    if (std::find(k_tiles.begin(), k_tiles.end(), anchor_kt) == k_tiles.end())
-        k_tiles.push_back(anchor_kt);
+    const auto& data = calibration->data;
+    const auto& expected = calibration->expected;
+    SearchFailure failure;
+    const auto k_tiles = cfg->required_k_tile > 0 ? std::vector<int>{cfg->required_k_tile}
+                                                  : k_candidates(cfg->M, cfg->K);
     bool have_result = false;
     rk_npu_matmul_strategy best_fast{}, best_stable{};
     for (int kt : k_tiles) {
-        if (!tune_k_partition_safe(cfg->M, cfg->K, kt))
-            continue;
         rknpu2_matmul_open::detail::I8KnWeights weights;
-        rc = weights.prepare(domain.get(), weight_config(cfg->K, cfg->N, kt), data.B_i8.data());
-        if (rc != RK_NPU_OK)
+        int rc = weights.prepare(domain, weight_config(cfg->K, cfg->N, kt), data.B_i8.data());
+        if (rc != RK_NPU_OK) {
+            failure.record(rc);
             continue;
+        }
         for (const auto &recipe : kLayoutRecipes) {
             // M1/M4 panels duplicate existing formats and showed no useful gain.
             if (cfg->M < 8 && (recipe.a >= RK_NPU_MATMUL_A_LAYOUT_PANEL8 ||
@@ -1260,12 +1259,17 @@ int autotune_impl(rk_npu_ctx *ctx, const rk_npu_matmul_autotune_config *cfg,
                 const auto pcfg = plan_config(s, cfg->timeout_ms);
                 rknpu2_matmul_open::detail::I8KnMemoryInfo memory{};
                 // Validates every K wave, M tail and full-row DPU notch before allocation/submit.
-                if (rknpu2_matmul_open::detail::query_i8_kn_memory(pcfg, &memory) != RK_NPU_OK)
+                rc = rknpu2_matmul_open::detail::query_i8_kn_memory(pcfg, &memory);
+                if (rc != RK_NPU_OK) {
+                    failure.record(rc);
                     continue;
+                }
                 rknpu2_matmul_open::detail::I8KnPlan plan;
-                rc = plan.prepare(domain.get(), pcfg);
-                if (rc != RK_NPU_OK)
+                rc = plan.prepare(domain, pcfg);
+                if (rc != RK_NPU_OK) {
+                    failure.record(rc);
                     continue;
+                }
                 bool valid = true;
                 // Repeated prepared submits catch the previously observed first-run-only success.
                 for (int trial = 0; trial < 2 && valid; ++trial) {
@@ -1273,15 +1277,18 @@ int autotune_impl(rk_npu_ctx *ctx, const rk_npu_matmul_autotune_config *cfg,
                     rc = run_collect_exact(plan, weights, kind, data, actual);
                     if (rc == RK_NPU_ERR_SUBMIT)
                         return rc;
-                    valid = rc == RK_NPU_OK && equal_i32(exact_reference, actual);
+                    valid = rc == RK_NPU_OK && equal_i32(expected.i32, actual);
+                    if (!valid) failure.record(rc == RK_NPU_OK ? RK_NPU_ERR_SUBMIT : rc);
                 }
                 if (!valid)
                     continue;
                 SingleRunner runner(&plan, kind, cpu_mask, cpu_count);
                 rc = runner.start();
-                if (rc != RK_NPU_OK)
+                if (rc != RK_NPU_OK) {
+                    failure.record(rc);
                     continue;
-                TuneOutput output((size_t)cfg->M * cfg->N);
+                }
+                TuneOutput output((size_t)cfg->M * cfg->N, op_traits(kind).output);
                 rknpu2_matmul_open::tune::Score score;
                 rc = rknpu2_matmul_open::tune::measure({cfg->warmup, cfg->loops, cfg->repeats},
                     [&](rknpu2_matmul_open::tune::Sample& one) {
@@ -1290,6 +1297,7 @@ int autotune_impl(rk_npu_ctx *ctx, const rk_npu_matmul_autotune_config *cfg,
                     }, [&] { return same_tune_output(kind, expected, output); }, score);
                 if (rc == RK_NPU_ERR_SUBMIT) return rc;
                 if (rc != RK_NPU_OK) {
+                    failure.record(rc);
                     if (cfg->verbose)
                         std::fprintf(stderr, "autotune: reject %s Kt=%d Nt=%d after pipeline validation\n",
                                      recipe.name, kt, nt);
@@ -1311,7 +1319,7 @@ int autotune_impl(rk_npu_ctx *ctx, const rk_npu_matmul_autotune_config *cfg,
         }
     }
     if (!have_result)
-        return RK_NPU_ERR_SUBMIT;
+        return failure.code;
     if (fastest)
         *fastest = best_fast;
     if (stable)
@@ -1319,11 +1327,44 @@ int autotune_impl(rk_npu_ctx *ctx, const rk_npu_matmul_autotune_config *cfg,
     return RK_NPU_OK;
 }
 
+int autotune_impl(rk_npu_ctx *ctx, const rk_npu_matmul_autotune_config *cfg,
+                  rk_npu_matmul_op_kind kind, rk_npu_matmul_strategy *fastest,
+                  rk_npu_matmul_strategy *stable,
+                  std::optional<Calibration>* shared = nullptr) {
+    if (!ctx || !valid_config(cfg) || (!fastest && !stable) ||
+        !supported_shape(kind, cfg->M, cfg->K))
+        return RK_NPU_ERR_PARAM;
+    std::unique_ptr<rk_npu_iommu_domain, decltype(&rk_npu_iommu_domain_free)> domain(
+        rk_npu_iommu_domain_create(ctx, 0), rk_npu_iommu_domain_free);
+    if (!domain)
+        return RK_NPU_ERR_DOMAIN;
+    const uint32_t npu_mask =
+        fixed_npu_mask(cfg->allowed_npu_core_mask ? cfg->allowed_npu_core_mask : 7u, cfg->N);
+    uint64_t allowed_cpu =
+        (cfg->allowed_cpu_core_mask ? cfg->allowed_cpu_core_mask : process_cpu_mask()) &
+        process_cpu_mask();
+    const auto cpu_order = preferred_cpus(allowed_cpu);
+    const int cpu_count = std::min(4, (int)cpu_order.size());
+    const uint64_t cpu_mask = first_cpu_mask(cpu_order, cpu_count);
+    if (!npu_mask || !cpu_count)
+        return RK_NPU_ERR_PARAM;
+    std::optional<Calibration> local;
+    return rknpu2_matmul_open::tune::on_worker(cpu_mask, [&] {
+        pin_openmp_team(cpu_mask, cpu_count);
+        // The leader also creates submit and execution threads. Let them
+        // inherit the full selected mask, not just the leader's CPU.
+        if (!rknpu2_matmul_open::tune::set_thread_cpu_mask(cpu_mask))
+            return RK_NPU_ERR_PARAM;
+        return search_partitions(domain.get(), cfg, kind, npu_mask, cpu_mask, cpu_count,
+                                 shared ? *shared : local, fastest, stable);
+    });
+}
+
 int autotune_cached_impl(
     rk_npu_ctx* ctx, const rk_npu_matmul_autotune_config* cfg,
     rk_npu_matmul_op_kind kind, const char* cache_path, int refresh,
     rk_npu_matmul_strategy* fastest, rk_npu_matmul_strategy* stable,
-    int* cache_hit) {
+    int* cache_hit, std::optional<Calibration>* shared = nullptr) {
     if (!ctx || !valid_config(cfg) || !supported_op_kind(kind) ||
         (!fastest && !stable) || (cache_path && !*cache_path))
         return RK_NPU_ERR_PARAM;
@@ -1346,7 +1387,7 @@ int autotune_cached_impl(
         std::fprintf(stderr, "autotune cache: %s%s\n",
                      refresh ? "refresh " : "miss ",
                      path.empty() ? "(cache directory unavailable)" : path.c_str());
-    const int rc = autotune_impl(ctx, cfg, kind, &cached_fast, &cached_stable);
+    const int rc = autotune_impl(ctx, cfg, kind, &cached_fast, &cached_stable, shared);
     if (rc != RK_NPU_OK) return rc;
     if (fastest) *fastest = cached_fast;
     if (stable) *stable = cached_stable;
@@ -1381,57 +1422,51 @@ int autotune_family_impl(
     int hit_count = 0;
     int miss_count = 0;
 
-    std::set<int> k_tiles;
-    for (int i = 0; i < cfg->m_count; ++i) {
-        const std::vector<int> one = k_candidates(cfg->m_values[i], cfg->K);
-        k_tiles.insert(one.begin(), one.end());
-    }
-    if (k_tiles.empty()) return RK_NPU_ERR_PARAM;
-
+    struct Partition {
+        std::vector<rk_npu_matmul_strategy> fast, stable;
+        double total = 0, robust = 0;
+    };
+    std::map<int, Partition> partitions;
     double frequency_sum = 0;
-    for (int i = 0; i < cfg->m_count; ++i)
+    for (int i = 0; i < cfg->m_count; ++i) {
+        const int m = cfg->m_values[i];
+        if (!supported_shape(kind, m, cfg->K)) return RK_NPU_ERR_PARAM;
+        for (int kt : k_candidates(m, cfg->K)) partitions.try_emplace(kt);
         frequency_sum += cfg->frequencies ? cfg->frequencies[i] : 1.0;
+    }
 
-    bool have_fast = false, have_stable = false;
-    double best_fast_score = 0, best_stable_score = 0;
-    std::vector<rk_npu_matmul_strategy> best_fast((size_t)cfg->m_count);
-    std::vector<rk_npu_matmul_strategy> best_stable((size_t)cfg->m_count);
-
-    for (int kt : k_tiles) {
-        std::vector<rk_npu_matmul_strategy> family_fast((size_t)cfg->m_count);
-        std::vector<rk_npu_matmul_strategy> family_stable((size_t)cfg->m_count);
-        double fast_score = 0, stable_score = 0;
-        int rc = RK_NPU_OK;
-        for (int i = 0; i < cfg->m_count && rc == RK_NPU_OK; ++i) {
-            rk_npu_matmul_autotune_config one{};
-            one.M = cfg->m_values[i];
-            one.N = cfg->N;
-            one.K = cfg->K;
-            one.allowed_npu_core_mask = cfg->allowed_npu_core_mask;
-            one.allowed_cpu_core_mask = cfg->allowed_cpu_core_mask;
-            one.warmup = cfg->warmup;
-            one.loops = cfg->loops;
-            one.repeats = cfg->repeats;
-            one.timeout_ms = cfg->timeout_ms;
-            one.verbose = cfg->verbose;
-            one.required_k_tile = kt;
+    // Visit M first so only one calibration (including the full B) is
+    // resident. A row of cache hits never creates the calibration.
+    SearchFailure failure;
+    for (int i = 0; i < cfg->m_count && !partitions.empty(); ++i) {
+        std::optional<Calibration> calibration;
+        rk_npu_matmul_autotune_config one{};
+        one.M = cfg->m_values[i];
+        one.N = cfg->N;
+        one.K = cfg->K;
+        one.allowed_npu_core_mask = cfg->allowed_npu_core_mask;
+        one.allowed_cpu_core_mask = cfg->allowed_cpu_core_mask;
+        one.warmup = cfg->warmup;
+        one.loops = cfg->loops;
+        one.repeats = cfg->repeats;
+        one.timeout_ms = cfg->timeout_ms;
+        one.verbose = cfg->verbose;
+        const double frequency = cfg->frequencies ? cfg->frequencies[i] : 1.0;
+        for (auto it = partitions.begin(); it != partitions.end();) {
+            one.required_k_tile = it->first;
+            rk_npu_matmul_strategy fast{}, stable{};
+            int rc;
             if (use_cache) {
                 std::string member_path;
                 if (cache_directory) {
                     AutotuneCacheKey member_key{};
-                    if (!make_cache_key(ctx, &one, kind, member_key)) {
-                        rc = RK_NPU_ERR_PARAM;
-                        break;
-                    }
-                    member_path = cache_path_in_directory(
-                        cache_directory, member_key);
+                    if (!make_cache_key(ctx, &one, kind, member_key)) return RK_NPU_ERR_PARAM;
+                    member_path = cache_path_in_directory(cache_directory, member_key);
                 }
                 int one_hit = 0;
-                rc = autotune_cached_impl(
-                    ctx, &one, kind,
+                rc = autotune_cached_impl(ctx, &one, kind,
                     cache_directory ? member_path.c_str() : nullptr,
-                    refresh, &family_fast[(size_t)i],
-                    &family_stable[(size_t)i], &one_hit);
+                    refresh, &fast, &stable, &one_hit, &calibration);
                 if (rc == RK_NPU_OK) {
                     hit_count += one_hit;
                     miss_count += !one_hit;
@@ -1439,63 +1474,50 @@ int autotune_family_impl(
                     if (cache_misses) *cache_misses = miss_count;
                 }
             } else {
-                rc = autotune_impl(ctx, &one, kind,
-                                   &family_fast[(size_t)i],
-                                   &family_stable[(size_t)i]);
+                rc = autotune_impl(ctx, &one, kind, &fast, &stable, &calibration);
             }
-            if (rc == RK_NPU_OK) {
-                const double frequency = cfg->frequencies
-                    ? cfg->frequencies[i] : 1.0;
-                fast_score += frequency * family_fast[(size_t)i].total_us;
-                stable_score += frequency * family_stable[(size_t)i].robust_us;
+            if (rc == RK_NPU_ERR_SUBMIT) return rc;
+            if (rc != RK_NPU_OK) {
+                failure.record(rc);
+                it = partitions.erase(it);
+                continue;
             }
+            auto& p = it->second;
+            p.fast.push_back(fast);
+            p.stable.push_back(stable);
+            p.total += frequency * fast.total_us;
+            p.robust += frequency * stable.robust_us;
+            ++it;
         }
-        if (rc == RK_NPU_ERR_SUBMIT) return rc;
-        if (rc != RK_NPU_OK) continue;
-        fast_score /= frequency_sum;
-        stable_score /= frequency_sum;
+    }
+    if (partitions.empty()) return failure.code;
+    const Partition* best_fast = nullptr;
+    const Partition* best_stable = nullptr;
+    for (auto& [kt, p] : partitions) {
+        p.total /= frequency_sum;
+        p.robust /= frequency_sum;
         if (cfg->verbose)
-            std::fprintf(stderr,
-                         "autotune family: Kt=%d weighted=%.2f robust=%.2f us\n",
-                         kt, fast_score, stable_score);
-        if (!have_fast || fast_score < best_fast_score) {
-            best_fast_score = fast_score;
-            best_fast = family_fast;
-            have_fast = true;
-        }
-        if (!have_stable || stable_score < best_stable_score) {
-            best_stable_score = stable_score;
-            best_stable = family_stable;
-            have_stable = true;
-        }
+            std::fprintf(stderr, "autotune family: Kt=%d weighted=%.2f robust=%.2f us\n",
+                         kt, p.total, p.robust);
+        if (!best_fast || p.total < best_fast->total) best_fast = &p;
+        if (!best_stable || p.robust < best_stable->robust) best_stable = &p;
     }
-    if ((want_fast && !have_fast) || (want_stable && !have_stable))
-        return RK_NPU_ERR_SUBMIT;
 
-    if (want_fast) {
-        fastest_summary->weight_config = {
-            cfg->K, cfg->N, best_fast[0].k_tile};
-        fastest_summary->weighted_total_us = best_fast_score;
-        double robust = 0;
+    auto publish = [&](const std::vector<rk_npu_matmul_strategy>& selected,
+                       rk_npu_matmul_family_summary* summary, rk_npu_matmul_strategy* strategies) {
+        summary->weight_config = {cfg->K, cfg->N, selected.front().k_tile};
+        double total = 0, robust = 0;
         for (int i = 0; i < cfg->m_count; ++i) {
-            fastest_strategies[i] = best_fast[(size_t)i];
-            robust += (cfg->frequencies ? cfg->frequencies[i] : 1.0) *
-                      best_fast[(size_t)i].robust_us;
+            strategies[i] = selected[i];
+            const double frequency = cfg->frequencies ? cfg->frequencies[i] : 1.0;
+            total += frequency * selected[i].total_us;
+            robust += frequency * selected[i].robust_us;
         }
-        fastest_summary->weighted_robust_us = robust / frequency_sum;
-    }
-    if (want_stable) {
-        stable_summary->weight_config = {
-            cfg->K, cfg->N, best_stable[0].k_tile};
-        stable_summary->weighted_robust_us = best_stable_score;
-        double total = 0;
-        for (int i = 0; i < cfg->m_count; ++i) {
-            stable_strategies[i] = best_stable[(size_t)i];
-            total += (cfg->frequencies ? cfg->frequencies[i] : 1.0) *
-                     best_stable[(size_t)i].total_us;
-        }
-        stable_summary->weighted_total_us = total / frequency_sum;
-    }
+        summary->weighted_total_us = total / frequency_sum;
+        summary->weighted_robust_us = robust / frequency_sum;
+    };
+    if (want_fast) publish(best_fast->fast, fastest_summary, fastest_strategies);
+    if (want_stable) publish(best_stable->stable, stable_summary, stable_strategies);
     if (use_cache && cfg->verbose)
         std::fprintf(stderr, "autotune family cache: hits=%d misses=%d\n",
                      hit_count, miss_count);
@@ -1694,9 +1716,15 @@ extern "C" int rk_npu_matmul_autotune_family_cached(
 }
 
 extern "C" int rk_npu_matmul_k_partition_query(int M, int K, int k_tile) {
-    if (M < 1 || K < 1 || k_tile < 1 || k_tile > K)
-        return RK_NPU_ERR_PARAM;
-    return tune_k_partition_safe(M, K, k_tile) ? RK_NPU_OK : RK_NPU_ERR_PARAM;
+    return M > 0 && valid_i8_partition(K, k_tile)
+        ? RK_NPU_OK : RK_NPU_ERR_PARAM;
+}
+
+extern "C" int rk_npu_matmul_shared_k_partitions(
+    int prefill_m, int K, rk_npu_matmul_k_partitions* out) {
+    if (prefill_m < 1 || K < 1 || !out) return RK_NPU_ERR_PARAM;
+    *out = shared_partitions(prefill_m, K);
+    return RK_NPU_OK;
 }
 
 extern "C" int rk_npu_matmul_workspace_memory_query(

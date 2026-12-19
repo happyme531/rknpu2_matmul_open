@@ -14,6 +14,12 @@
 
 namespace rknpu2_matmul_open::detail {
 
+// Device reduction uses the DPU row limit and must fit the worst-case
+// signed INT32 sum even when every term is -128 times -128.
+inline bool supports_i8_reduction(int m, int k) {
+    return m <= 128 && k <= 131071;
+}
+
 struct I8KnPlanConfig {
     int M = 0;
     int N = 0;

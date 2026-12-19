@@ -155,6 +155,8 @@ int main(int argc, char** argv) {
         {3, 5,   80,  33,  "odd_b3"},
         {4, 3,   64,  512, "mtile1_b4"},
         {2, 900, 32,  384, "large_m_b2"},
+        {2, 64,  96, 3840, "bank_split_b2"},
+        {2, 28,  64, 8192, "short_tail_b2"},
     };
 
     int fail = 0;

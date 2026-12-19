@@ -4,6 +4,7 @@
 #include <omp.h>
 #include <pthread.h>
 #include <sched.h>
+#include <thread>
 
 namespace rknpu2_matmul_open::tune {
 double median(std::vector<double> v) {
@@ -77,6 +78,24 @@ bool set_thread_cpu_mask(uint64_t mask) {
     cpu_set_t set;CPU_ZERO(&set);
     for(int c=0;c<64 && c<CPU_SETSIZE;++c) if(mask&(1ull<<c)) CPU_SET(c,&set);
     return mask && ::pthread_setaffinity_np(::pthread_self(),sizeof(set),&set)==0;
+}
+int on_worker(uint64_t mask, const std::function<int()>& fn) {
+    int rc = RK_NPU_ERR_PARAM;
+    try {
+        std::thread worker([&] {
+            try {
+                if (set_thread_cpu_mask(mask)) rc = fn();
+            } catch (const std::bad_alloc&) {
+                rc = RK_NPU_ERR_NOMEM;
+            } catch (...) {
+                rc = RK_NPU_ERR_PARAM;
+            }
+        });
+        worker.join();
+    } catch (...) {
+        return RK_NPU_ERR_NOMEM;
+    }
+    return rc;
 }
 uint64_t double_bits(double d) { uint64_t b;static_assert(sizeof(b)==sizeof(d));std::memcpy(&b,&d,sizeof(b));return b; }
 double bits_double(uint64_t b) { double d;std::memcpy(&d,&b,sizeof(d));return d; }

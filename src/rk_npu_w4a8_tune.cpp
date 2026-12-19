@@ -4,25 +4,8 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cstdio>
-#include <thread>
 
 namespace rknpu2_matmul_open::w4_tune {
-int on_worker(const Resources& r,const std::function<int()>& fn) {
-    int rc=RK_NPU_ERR_PARAM;
-    try {
-        std::thread worker([&] {
-            try {
-                // Child submit/OpenMP workers inherit the same allowed CPUs,
-                // matching a caller that applies strategy.cpu_core_mask before
-                // workspace creation. Do not mutate the caller's OpenMP team.
-                rc=rknpu2_matmul_open::tune::set_thread_cpu_mask(r.cpu)?fn():RK_NPU_ERR_PARAM;
-            }
-            catch(const std::bad_alloc&) {rc=RK_NPU_ERR_NOMEM;} catch(...) {rc=RK_NPU_ERR_PARAM;}
-        });
-        worker.join();
-    } catch(...) {return RK_NPU_ERR_NOMEM;}
-    return rc;
-}
 int tune(rk_npu_ctx* ctx,const rk_npu_w4a8_autotune_config& c,const int8_t* B,const float* scales,
          const Profile& p,const Resources& r,Strategy& fast,Strategy& stable,bool panel8) {
     const auto choices=candidates(c,p,r,panel8);if(choices.empty()) return RK_NPU_ERR_PARAM;
@@ -124,7 +107,7 @@ int entry(rk_npu_ctx* ctx,const rk_npu_w4a8_autotune_config* c,const int8_t* B,c
             const auto k=key(ctx,*c,p,r,panel8),file=path?std::string(path):cache_path(k);
             if(!load(file,k,*c,p,r,f,s,panel8)) {publish(fast,f);publish(stable,s);if(hit) *hit=1;return RK_NPU_OK;}
         }
-        rc=on_worker(r,[&]{return cache?cached(ctx,*c,B,scale,p,r,path,refresh,f,s,hit,panel8):tune(ctx,*c,B,scale,p,r,f,s,panel8);});
+        rc=rknpu2_matmul_open::tune::on_worker(r.cpu,[&]{return cache?cached(ctx,*c,B,scale,p,r,path,refresh,f,s,hit,panel8):tune(ctx,*c,B,scale,p,r,f,s,panel8);});
         if(!rc) {publish(fast,f);publish(stable,s);}
         return rc;
     } catch(const std::bad_alloc&) {return RK_NPU_ERR_NOMEM;} catch(...) {return RK_NPU_ERR_PARAM;}

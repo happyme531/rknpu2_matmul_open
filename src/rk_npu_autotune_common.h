@@ -21,6 +21,8 @@ uint64_t first_cpu_mask(const std::vector<int>&,int count);
 uint32_t fixed_npu_mask(uint32_t allowed,int N,int channel_alignment=32);
 void pin_openmp_team(uint64_t cpu_mask,int threads);
 bool set_thread_cpu_mask(uint64_t cpu_mask);
+// Isolate the calling thread's affinity and OpenMP team from the search.
+int on_worker(uint64_t cpu_mask, const std::function<int()>& fn);
 uint64_t double_bits(double);
 double bits_double(uint64_t);
 struct Hash {

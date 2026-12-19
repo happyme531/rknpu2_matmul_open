@@ -41,14 +41,13 @@ void make_b_slice(int N, int k0, int kt, const int8_t* B,
 } /* namespace */
 
 int query_i8_kn_memory(const I8KnPlanConfig& config, I8KnMemoryInfo* out) {
-    if (!out || config.M <= 0 || config.N <= 0 || config.K <= 0 ||
-        config.k_tile <= 0 || config.k_tile > config.K || config.n_tile <= 0 ||
+    if (!out || config.M <= 0 || config.N <= 0 ||
+        !valid_i8_partition(config.K, config.k_tile) || config.n_tile <= 0 ||
         config.npu_core_mask == 0 || (config.npu_core_mask & ~7u) != 0 ||
         config.npu_core_mask == 5u || config.npu_core_mask == 6u ||
         config.timeout_ms == 0)
         return RK_NPU_ERR_PARAM;
-    // No signed INT32 overflow even for -128 * -128 in every term.
-    if ((config.npu_reduce && (config.M > 128 || config.K > 131071)) ||
+    if ((config.npu_reduce && !supports_i8_reduction(config.M, config.K)) ||
         (config.npu_dequant && !config.npu_reduce)) return RK_NPU_ERR_PARAM;
 
     const int align_n = std::max(MIN_CHANNEL_TILE,
@@ -96,8 +95,7 @@ int query_i8_kn_memory(const I8KnPlanConfig& config, I8KnMemoryInfo* out) {
 
 int query_i8_kn_weight_memory(const I8KnWeightConfig& config,
                               I8KnMemoryInfo* out) {
-    if (!out || config.K <= 0 || config.N <= 0 || config.k_tile <= 0 ||
-        config.k_tile > config.K)
+    if (!out || config.N <= 0 || !valid_i8_partition(config.K, config.k_tile))
         return RK_NPU_ERR_PARAM;
     I8KnMemoryInfo info{};
     for (int k0 = 0; k0 < config.K; k0 += config.k_tile) {
@@ -122,30 +120,15 @@ I8KnPlan::~I8KnPlan() {
 int I8KnPlan::prepare(rk_npu_iommu_domain* domain,
                       const I8KnPlanConfig& config) {
     I8KnMemoryInfo memory{};
-    if (query_i8_kn_memory(config, &memory) != RK_NPU_OK)
-        return RK_NPU_ERR_PARAM;
-    if (!domain || !domain->ctx || ctx_ || config.M <= 0 || config.N <= 0 ||
-        config.K <= 0 || config.k_tile <= 0 || config.k_tile > config.K ||
-        config.n_tile <= 0 || config.npu_core_mask == 0 ||
-        (config.npu_core_mask & ~7u) != 0 || config.npu_core_mask == 5u ||
-        config.npu_core_mask == 6u ||
-        config.timeout_ms == 0)
-        return RK_NPU_ERR_PARAM;
-
-    const int align_n = std::max(MIN_CHANNEL_TILE,
-                                 align_up(config.N, MIN_CHANNEL_TILE));
-    const int n_tile = std::min(align_n,
-                                align_up(config.n_tile, MIN_CHANNEL_TILE));
-    const int n_cores = __builtin_popcount(config.npu_core_mask);
-    if (ceil_div(align_n, n_tile) < n_cores)
+    if (!domain || !domain->ctx || ctx_ || query_i8_kn_memory(config, &memory) != RK_NPU_OK)
         return RK_NPU_ERR_PARAM;
 
     ctx_ = domain->ctx;
     domain_ = domain;
     retain_domain(domain_);
     config_ = config;
-    config_.n_tile = n_tile;
-    const int count = ceil_div(config.K, config.k_tile);
+    config_.n_tile = align_up(std::min(config.N, config.n_tile), MIN_CHANNEL_TILE);
+    const int count = int(memory.wave_count);
     waves_.resize((size_t)count);
     a_scale_.resize((size_t)config_.M, 1.0f);
     int rc = RK_NPU_OK;
@@ -648,22 +631,17 @@ I8KnWeights::~I8KnWeights() {
 int I8KnWeights::prepare(rk_npu_iommu_domain* domain,
                          const I8KnWeightConfig& config,
                          const int8_t* B_rowmajor) {
-    if (!domain || !domain->ctx || !B_rowmajor || ctx_ || config.K <= 0 || config.N <= 0 ||
-        config.k_tile <= 0 || config.k_tile > config.K)
+    I8KnMemoryInfo memory{};
+    if (!domain || !domain->ctx || !B_rowmajor || ctx_ ||
+        query_i8_kn_weight_memory(config, &memory) != RK_NPU_OK)
         return RK_NPU_ERR_PARAM;
 
     ctx_ = domain->ctx;
     domain_ = domain;
     retain_domain(domain_);
     config_ = config;
-    I8KnMemoryInfo memory{};
-    int rc = query_i8_kn_weight_memory(config_, &memory);
-    if (rc != RK_NPU_OK) {
-        release();
-        return rc;
-    }
     waves_.resize((size_t)memory.wave_count);
-    rc = arena_.alloc(domain_, memory.weight_bytes);
+    int rc = arena_.alloc(domain_, memory.weight_bytes);
     uint64_t weight_offset = 0;
     for (size_t w = 0; rc == RK_NPU_OK && w < waves_.size(); ++w) {
         const int k0 = (int)w * config_.k_tile;
@@ -826,9 +804,9 @@ int I8KnWeights::build_compressed_layout(int n_tile, const int8_t* B,
 
 int I8KnWeights::prepare_compress(rk_npu_iommu_domain* domain,
     const I8KnWeightConfig& config, const int8_t* B) {
-    if (!domain || !domain->ctx || !B || ctx_ || config.K <= 0 || config.N <= 0 ||
+    if (!domain || !domain->ctx || !B || ctx_ || config.N <= 0 ||
         config.K > INT32_MAX - 32 || config.N > INT32_MAX - 32 ||
-        config.k_tile <= 0 || config.k_tile > config.K) return RK_NPU_ERR_PARAM;
+        !valid_i8_partition(config.K, config.k_tile)) return RK_NPU_ERR_PARAM;
     ctx_ = domain->ctx; domain_ = domain; retain_domain(domain_);
     config_ = config; compressed_ = true;
     std::shared_ptr<CompressedLayout> layout;

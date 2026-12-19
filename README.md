@@ -139,8 +139,8 @@ multiple K waves also try `pipeline=2`; every shape selects by complete-call
 latency. M2/4/8 are supported for speculative decoding. Use the returned
 `config.cpu_threads` and `config.pipeline` instead of assuming either value.
 One CPU thread can run within the same four-core affinity mask. W4 tuning
-revision 5 invalidates older W4 scores and records the chain ceiling; W8 cache
-identity is unchanged. Explicit `RK_NPU_W4A8_CHAIN` workspaces allocate all
+revision 5 invalidates older W4 scores and records the chain ceiling. W8
+tuning uses its own cache revision. Explicit `RK_NPU_W4A8_CHAIN` workspaces allocate all
 packed A and partials and submit once, without consulting the environment.
 See [execution and autotuning](docs/API.md) and [environment settings](ENV.md).
 

@@ -67,7 +67,6 @@ int tune(rk_npu_ctx*,const rk_npu_w4a8_autotune_config&,const int8_t*,const floa
 int cached(rk_npu_ctx*,const rk_npu_w4a8_autotune_config&,const int8_t*,const float*,
            const Profile&,const Resources&,const char* path,int refresh,
            Strategy&,Strategy&,int* hit,bool panel8=false);
-int on_worker(const Resources&,const std::function<int()>&);
 } // namespace rknpu2_matmul_open::w4_tune
 
 struct rk_npu_w4a8_tuning_profile {

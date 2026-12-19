@@ -123,6 +123,14 @@ enum : uint32_t {
 constexpr int MIN_CHANNEL_TILE         = 32;
 constexpr int CBUF_BANK_SIZE           = 256 * 128;   /* 32768 bytes */
 constexpr int RK_CBUF_BANKS            = 12;
+// One INT8 group streams 32 channels. Leave one bank for input and
+// one for a partially occupied weight bank across the supported range.
+constexpr int I8_MAX_WAVE_K = (RK_CBUF_BANKS - 2) * CBUF_BANK_SIZE / MIN_CHANNEL_TILE;
+
+inline bool valid_i8_partition(int K, int tile) {
+    // Each full wave and the last (possibly padded) tail fit the same bound.
+    return tile > 0 && tile <= K && tile <= I8_MAX_WAVE_K;
+}
 constexpr int RK_LINE_STRIDE_GROUP_CAP = 13;
 constexpr int FEATURE_ATOMIC           = 16;          /* output channels per surface */
 
@@ -219,6 +227,8 @@ struct I8GroupItem {
     const rk_npu_mem* output;
     int core;
 };
+// Upper bound across nonempty MoE jobs, including M splits and N groups.
+size_t i8_group_task_bound(int k, int n, bool native, size_t rows, size_t jobs);
 int build_i8_group(const std::vector<I8GroupItem>& items,
                    rk_npu_mem* regcmd, rk_npu_mem* task,
                    uint32_t task_start[3], uint32_t task_count[3]);

@@ -27,7 +27,7 @@ int family(rk_npu_ctx* ctx,const rk_npu_w4a8_family_config* cfg,const int8_t* B,
         std::vector<Strategy> best_f,best_s;
         double f_score=0,s_score=0;bool found=false;
         int hit_count=0,miss_count=0;
-        rc=on_worker(r,[&] {
+        rc=rknpu2_matmul_open::tune::on_worker(r.cpu,[&] {
             for(int kt:k_candidates(base,p)) {
                 std::vector<Strategy> f(cfg->m_count),s(cfg->m_count);
                 double f_total=0,s_total=0;int one_rc=0;

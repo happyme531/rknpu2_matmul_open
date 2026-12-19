@@ -17,11 +17,8 @@
  *     outcome into a Status, with a tunable resource guard so pathologically
  *     large shapes are skipped instead of stalling the device.
  *
- * Note on "valid" shapes: the private raw-query helper accepts any positive M,N,K; the
- * hardware limits are implicit.  N is padded to 32 and the DPU notch caps at 13
- * groups, so N beyond ~416 currently produces WRONG results (no N tiling yet);
- * large K forces one PC-chained task per row.  Mapping exactly where PASS turns
- * to FAIL is the whole point of the sweep.
+ * The guard limits allocation size and task count independently of
+ * configuration validation. The grid tests one K wave per matrix.
  */
 #ifndef RK_NPU_TEST_COMMON_H
 #define RK_NPU_TEST_COMMON_H

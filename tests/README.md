@@ -55,10 +55,11 @@ and measurement parameters.  They create deterministic synthetic A/B/scales
 internally; callers do not need to provide model tensors.  The search derives a
 small K-tile grid around the CBUF M-tile capacity transition and full A/C layout
 recipes. CPU/NPU masks and thread counts are selected once, not benchmarked.
-The tuner rejects every
-candidate that is not bit-exact against a safe INT32 hardware anchor, then ranks
-the remaining candidates by one complete blocking-call latency with intra-call
-K-wave overlap enabled.
+The tuner compares every INT32 output twice against an independent CPU
+product before ranking complete calls with intra-call K-wave overlap.
+`test_i8_tiles` checks tile planning, register fields, shared partitions and
+the reference implementation on CPU. Its `--board` mode checks all outputs
+against scalar INT64 dot products across CBUF boundaries, K tails and layouts.
 
 Family autotune takes multiple M values plus optional relative call frequencies.
 It minimizes weighted end-to-end latency under one common K tile and returns a
@@ -168,6 +169,9 @@ LD_LIBRARY_PATH=build ./build/test_perf                   # coarse perf table, s
 LD_LIBRARY_PATH=build ./build/test_mem_api                # domains 0/1/2 native-GEM view smoke test
 LD_LIBRARY_PATH=build ./build/test_batch                  # batched single-submit smoke/perf test
 LD_LIBRARY_PATH=build ./build/test_quant_matmul            # typed API/autotune smoke
+LD_LIBRARY_PATH=build ./build/test_i8_tiles --board        # INT8 boundary regressions
+LD_LIBRARY_PATH=build ./build/test_moe_w8 --route-capacity # skewed routes and wide Down output
+LD_LIBRARY_PATH=build ./build/test_moe_w8 --long-k         # grouped K3840 with changing expert rows
 ```
 
 Cross-compiling on the x86 host links against a newer glibc than the board ships, so

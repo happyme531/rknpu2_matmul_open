@@ -297,6 +297,12 @@ endif()
 add_executable(test_quant_matmul tests/test_quant_matmul.cpp)
 target_link_libraries(test_quant_matmul PRIVATE rk_npu_matmul)
 
+add_executable(test_i8_tiles tests/test_i8_tiles.cpp)
+target_link_libraries(test_i8_tiles PRIVATE rk_npu_matmul)
+if(BUILD_TESTING)
+  add_test(NAME i8_tiles_cpu COMMAND test_i8_tiles)
+endif()
+
 add_executable(test_i8_dpu_chain tests/test_i8_dpu_chain.cpp)
 target_link_libraries(test_i8_dpu_chain PRIVATE rk_npu_matmul)
 
@@ -429,7 +435,7 @@ target_link_libraries(test_w4a8_tune_layout PRIVATE rk_npu_matmul)
 # CPU-only validation, including public C headers. Some hardware-only FP16
 # programs use __fp16 and therefore cannot be built by an x86 compiler.
 add_custom_target(rknpu2_matmul_open_cpu_tests DEPENDS
-  test_device test_cpu_kernels test_i4_cpu test_w4a4_linear_cpu test_w4a8_cpu
+  test_device test_cpu_kernels test_i8_tiles test_i4_cpu test_w4a4_linear_cpu test_w4a8_cpu
   test_w4a8_reduction test_w4a8_swiglu test_w4a8_ffn test_i4_bounds test_autotune_cpu test_panel_layout
   test_dcomp_codec test_w4a8_low_cpu test_w4a8_tune_layout_cpu
   test_quant_header_c test_f16_header_c test_i4_header_c test_w4a8_header_c test_mm_tune test_mm_gelu

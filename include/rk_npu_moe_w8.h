@@ -26,7 +26,7 @@ typedef enum rk_npu_moe_middle {
 } rk_npu_moe_middle;
 
 typedef struct rk_npu_moe_w8_weight_config {
-    int hidden;       /* >=64, multiple of 32 */
+    int hidden;       /* 64..10240 for W8, multiple of 32 */
     int intermediate; /* 32..512, multiple of 32 */
     int routed_experts; /* >=1 */
     int shared_expert;  /* 0 or 1; if present, expert index routed_experts */

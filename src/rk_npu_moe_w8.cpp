@@ -291,7 +291,7 @@ struct Commands {
 };
 
 static bool valid(const rk_npu_moe_w8_weight_config& c) {
-    return c.hidden>=64 && c.hidden%32==0 &&
+    return c.hidden>=64 && c.hidden<=I8_MAX_WAVE_K && c.hidden%32==0 &&
         c.intermediate>=32 && c.intermediate<=512 && c.intermediate%32==0 &&
         c.routed_experts>=1 &&
         (c.shared_expert==0 || c.shared_expert==1);
@@ -544,11 +544,12 @@ struct OutputRow {const int32_t* data;const float* scales;int rows,row;float sca
 // A single workspace accepts any logical top-k. Bound the physical
 // dispatch by both gather descriptors and gate/up partial storage.
 struct Dispatch {
-    int rows,ranks,worst_waves;
+    int rows,ranks,worst_waves,job_rows;
     size_t assignments,output_bytes;
 
     Dispatch(const rk_npu_moe_w8_config& c,Mode mode) {
         const int h=c.weights.hidden,n=c.weights.intermediate;
+        job_rows=mode==Mode::W8?(c.native_input?84:128):64;
         ranks=std::min(c.top_k,16);
         rows=std::min(c.max_rows,ranks<=8?256:(c.npu_cores==1?64:128));
         const int slots=ranks+c.weights.shared_expert;
@@ -559,6 +560,12 @@ struct Dispatch {
         // with room for at least one whole row in every layout.
         const size_t gate_rows=std::max(slots,rows*(std::min(ranks,8)+c.weights.shared_expert));
         output_bytes=4*std::max(assignments*h,gate_rows*2*n*worst_waves);
+    }
+    // Each nonempty group needs one tile. Every further tile consumes
+    // another full tile of assignments, even for a skewed distribution.
+    static size_t tile_bound(size_t total,size_t groups,int tile) {
+        groups=std::min(groups,total);
+        return groups+(total-groups)/tile;
     }
     int tile_rows(const Weights& w,int requested) const {
         const size_t row_bytes=size_t(ranks+w.config.shared_expert)*2*w.config.intermediate*4;
@@ -598,17 +605,25 @@ struct Workspace {
         result.alloc(device,dispatch.output_bytes);
         gate_a.sync(gate_a.mem.size,RK_NPU_SYNC_TO_DEVICE);
         gather_cmd.alloc(device,max*(w4?2:ceil_div(H,I8_COPY_MAX_CHANNELS)));gather_cmd.prepare_copies();
-        // At most one short job per expert, plus the full 64-row jobs.
-        const size_t jobs_max=std::min(max,size_t(c.weights.routed_experts)+c.weights.shared_expert+max/64);
+        const size_t jobs_max=Dispatch::tile_bound(max,size_t(c.weights.routed_experts)+
+                                                  c.weights.shared_expert,dispatch.job_rows);
+        size_t gate_tasks=0,down_tasks=0;
+        if(has_w8) {
+            // In a mixed chain only the shared expert uses W8. Each of its
+            // N shards repeats the M partition on at most npu_cores cores.
+            const size_t rows=w4?size_t(dispatch.rows)*c.npu_cores:max;
+            const size_t jobs=w4?size_t(ceil_div(dispatch.rows,dispatch.job_rows))*c.npu_cores:jobs_max;
+            using rknpu2_matmul_open::detail::i8_group_task_bound;
+            gate_tasks=i8_group_task_bound(H,2*N,c.native_input,rows,jobs);
+            down_tasks=i8_group_task_bound(N,H,c.native_input,rows,jobs);
+            gate_cmd.alloc(device,gate_tasks);
+            down_cmd.alloc(device,down_tasks);
+        }
         if(w4) {
             input4.alloc(device,size_t(dispatch.rows+1)*H);
-            // A mixed chain can also have one shared W8 job per core and tile.
-            const size_t command_jobs=has_w8?max/32+512:jobs_max;
-            gate4_cmd.alloc(device,command_jobs*dispatch.worst_waves,rknpu2_matmul_open::detail::I4_COMMAND_WORDS);
-            down4_cmd.alloc(device,command_jobs,rknpu2_matmul_open::detail::I4_COMMAND_WORDS);
-        }
-        if(has_w8) {
-            gate_cmd.alloc(device,max/32+512);down_cmd.alloc(device,max/32+512);
+            gate4_cmd.alloc(device,jobs_max*dispatch.worst_waves+gate_tasks,
+                            rknpu2_matmul_open::detail::I4_COMMAND_WORDS);
+            down4_cmd.alloc(device,jobs_max+down_tasks,rknpu2_matmul_open::detail::I4_COMMAND_WORDS);
         }
         input_scales.resize(c.max_rows);output_rows.resize(max);
         groups.resize(c.weights.routed_experts+c.weights.shared_expert);
@@ -694,7 +709,7 @@ struct Workspace {
             if(config.weights.shared_expert)groups[R].push_back({r,top});
         }
         jobs.clear();
-        const int tile=w4?64:(native?84:128);
+        const int tile=dispatch.job_rows;
         // Keep each job's integer partials adjacent regardless of its K layout.
         size_t assignments=0,partial_rows=0,gate_tasks=0;
         for(int e=0;e<int(groups.size());++e) {

@@ -16,7 +16,8 @@
  *
  * Execution workspaces are fixed to one exact M/strategy. Immutable packed
  * weights are fixed only to (K,N,Ktile), so one logical LLM weight can be
- * shared across workspaces for changing sequence lengths. A and C are compact
+ * shared across workspaces for changing sequence lengths. Individual K tiles
+ * are limited to 10240 channels. A and C are compact
  * row-major host tensors supplied to each blocking run call. FP16 tensors use
  * raw IEEE binary16 bits stored in uint16_t.
  *
@@ -183,9 +184,18 @@ void rk_npu_matmul_family_autotune_config_init(
     rk_npu_matmul_family_autotune_config* cfg, int N, int K,
     int m_count, const int* m_values);
 
-/* Pure CPU query of the library's conservative online-tuning K partition
- * policy. Returns OK for an eligible partition, PARAM otherwise. */
+/* Eligibility of the K partition for normal A/native C. Layout-specific
+ * constraints are checked separately by the workspace memory query. */
 int rk_npu_matmul_k_partition_query(int M, int K, int k_tile);
+
+/* Compact search set for weights shared by decode and prefill. The first
+ * entry is the default without tuning. Caller scores the distinct partitions
+ * using its own mix of calls. No device access or allocation is required. */
+typedef struct rk_npu_matmul_k_partitions {
+    int count;
+    int tiles[6];
+} rk_npu_matmul_k_partitions;
+int rk_npu_matmul_shared_k_partitions(int prefill_m, int K, rk_npu_matmul_k_partitions* out);
 
 /* Autotune searches K/N tiles and validated A/C layout recipes, with fixed
  * resources selected from the masks. It is shape/mask-only: callers do not

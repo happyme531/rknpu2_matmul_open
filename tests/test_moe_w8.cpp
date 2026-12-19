@@ -47,7 +47,40 @@ static double relative(const std::vector<float>& got,const std::vector<float>& e
     for(size_t i=0;i<got.size();++i){require(std::isfinite(got[i]),"nonfinite output");double x=double(got[i])-expected[i];d+=x*x;n+=double(expected[i])*expected[i];}
     return n?std::sqrt(d/n):(d?INFINITY:0);
 }
+// Keep the large routed bank out of the small default smoke test.
+static void skewed_routes(rk_npu_iommu_domain* domain,int hidden,int experts,int gate_tasks,int down_tasks) {
+    constexpr int rows=256,top=8,n=32;
+    rk_npu_moe_w8_config cfg{};
+    rk_npu_moe_w8_config_init(&cfg,hidden,n,experts,0,top,rows);
+    std::vector<int8_t> gate(size_t(hidden)*2*n,1),down(size_t(n)*hidden,1),x(size_t(rows)*hidden,1);
+    std::vector<float> gs(2*n,1.f/hidden),ds(hidden),scales(rows),routes(rows*top,1.f/top);
+    // Alternate token amplitudes and channel scales across N tile boundaries.
+    for(int r=0;r<rows;++r)scales[r]=r%2?1.f:.5f;
+    for(int j=0;j<hidden;++j)ds[j]=float(1+j%3)/n;
+    std::vector<rk_npu_moe_w8_expert> bank(experts,{gate.data(),gs.data(),down.data(),ds.data()});
+    std::vector<int32_t> ids(rows*top);
+    // For 512 experts, the first 128 receive 13 rows and all others one.
+    for(int i=0;i<rows*top;++i)ids[i]=i<experts?i:(i-experts)%128;
+    std::unique_ptr<rk_npu_moe_w8_weights,decltype(&rk_npu_moe_w8_weights_free)> weights(
+        rk_npu_moe_w8_weights_create(domain,&cfg.weights,bank.data()),rk_npu_moe_w8_weights_free);
+    std::unique_ptr<rk_npu_moe_w8_workspace,decltype(&rk_npu_moe_w8_workspace_free)> work(
+        rk_npu_moe_w8_workspace_create(domain,&cfg),rk_npu_moe_w8_workspace_free);
+    require(weights&&work,"routed bank and workspace");
+    std::vector<float> output(x.size());
+    rk_npu_moe_w8_timings t{};
+    check(rk_npu_moe_w8_run_quantized(work.get(),weights.get(),rows,x.data(),scales.data(),
+                                      ids.data(),routes.data(),output.data(),&t));
+    require(t.gemm_tasks==uint32_t(gate_tasks+down_tasks),"gate and down task counts");
+    for(int r=0;r<rows;++r) {
+        const float v=scales[r],middle=v*v/(1.f+std::exp(-v));
+        for(int j=0;j<hidden;++j)
+            require(std::abs(output[size_t(r)*hidden+j]-middle*n*ds[j])<1e-5f,"routed output");
+    }
+    std::printf("PASS H=%d experts=%d gate=%d down=%d\n",hidden,experts,gate_tasks,down_tasks);
+}
+
 int main(int argc,char** argv) try {
+    const bool long_k=argc>1 && std::string(argv[1])=="--long-k";
     const bool npu=argc>1 && std::string(argv[1])=="--npu-middle";
     const bool split=argc>1 && std::string(argv[1])=="--w4-split";
     const bool wide=argc>1 && std::string(argv[1])=="--w4-wide";
@@ -56,7 +89,13 @@ int main(int argc,char** argv) try {
     const auto create_workspace=w4?rk_npu_moe_w4_workspace_create:rk_npu_moe_w8_workspace_create;
     auto* ctx=rk_npu_open(nullptr);require(ctx,"open NPU");
     auto* domain=rk_npu_iommu_domain_create(ctx,15);require(domain,"create domain");
-    const int H=wide?8128:(split?576:64),N=npu?512:(w4?64:32),E=3,TOP=2,MAX=256;
+    if(argc>1 && std::string(argv[1])=="--route-capacity") {
+        skewed_routes(domain,7936,512,640,512);
+        skewed_routes(domain,9728,128,768,256);
+        rk_npu_iommu_domain_free(domain);rk_npu_close(ctx);
+        return 0;
+    }
+    const int H=wide?8128:(split?576:long_k?3840:64),N=npu?512:(w4?64:32),E=3,TOP=2,MAX=256;
     rk_npu_moe_w8_config config;rk_npu_moe_w8_config_init(&config,H,N,E,1,TOP,MAX);
     if(argc>2)config.npu_cores=std::stoi(argv[2]);
     config.middle=npu?RK_NPU_MOE_MIDDLE_NPU_LUT:RK_NPU_MOE_MIDDLE_CPU;

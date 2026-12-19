@@ -269,26 +269,39 @@ register values:
    32-channel groups. CPU uses up to four permitted CPUs, preferring cores 4–7.
    There is **no timing search over core masks or thread counts**. Supply a
    narrower permission mask to use fewer resources.
-2. Estimate the CBUF transition and derive the small aligned K-tile grid.
-   Add a <=2048-wave anchor, respecting `required_k_tile`. The interval
-   `(3072,4096)`, containing the recorded K3840 submit failure, is conservatively
-   excluded for M>4, including K tails. Split K tiles above 2048 also use
-   1024-aligned partitions. `rk_npu_matmul_k_partition_query(M,K,k_tile)` exposes
-   this same CPU-only policy to callers selecting a shared packed-weight partition.
-   This conservative policy is not a universal hardware safety formula.
+2. Generate K tiles around the CBUF capacity transition, including balanced
+   partitions and full K when it fits. Set `required_k_tile` to constrain the
+   search to one packed partition. `rk_npu_matmul_shared_k_partitions(M,K,&out)`
+   gives a compact list for weights shared by decode and prefill. The first
+   `out.count` values in `out.tiles` are distinct and `out.tiles[0]` is the
+   default for callers without measurements. The application can score the
+   candidates using its own mix of decode and prefill calls.
 3. Derive N tiles from the fixed core count and `Ntile <= 3072`.
 4. Enumerate complete layout recipes: normal A/native C, native A/native C,
    `pn8`, `pn16`, `pc8`, `p8`, `p16`. A layout is part of each recipe, not an
    additional Cartesian search. Normal/native remain useful fallbacks.
-5. Validate every K-wave's dimensions before submit. Current panel-A guards:
+5. Check every physical wave, including the final K tail. The CPU-only
+   `rk_npu_matmul_k_partition_query(M,K,k_tile)` checks K eligibility for
+   normal A/native C. Use `rk_npu_matmul_workspace_memory_query` to check the
+   complete strategy, including layout and N splits. Panel A with
    width 8 requires Ktile<=2048; width 16 requires Ktile<=4096. M and M tiles
    must be divisible by the panel width. Panel C also requires its full-row DPU
    notch to fit 13 bits; CPU addressing includes align32(N) padding.
-6. Require two exact INT32 comparisons against the anchor, then measure every
-   legal candidate through the complete production pipeline. There is no
-   NPU-only top-1 pruning. Validate typed output after every timed call (outside
-   its measured interval), so repeated-submit or CPU-conversion errors exclude
-   the candidate. Submit failures still stop tuning.
+6. Compute an independent row-major integer product on the CPU from the
+   original B and full-row activation codes. Check every INT32 result twice
+   before timing the candidate. Check the typed output after each timed call
+   using FP32 scales or, for explicit DPU dequantization, FP16 coefficients.
+   Reference computation and validation are outside the measured interval.
+   A submit failure stops the search.
+
+Each physical INT8 wave supports up to 10240 K channels. Wider logical
+reductions use split K in the typed APIs. The direct batched interface and
+W8 expert gate use a single wave. The planner budgets a 32-channel weight
+group and reserves an extra bank for a partial group ending inside a bank.
+It accounts for 64-byte entries per physical input row and programs the
+startup height for each actual M tile, including its tail. For example,
+normal A at M64/K3840 uses 59+5 rows and keeps K intact. Panel layouts
+retain their separate limits, including Ktile <= 8192 for panel C.
 
 `pnW` means panel A plus existing native C; `pc8` means normal A plus panel C;
 `pW` means both sides use panels. Within an M panel the layouts are
@@ -306,7 +319,7 @@ The returned strategy is a plain value and may be cached or serialized. Its
 `a_layout` and `c_layout` are execution details; public A/C remain compact row-major.
 `c_layout=0` means the previous native C format. The alpha strategy struct was
 extended: rebuild callers together with the library; do not reuse old binary
-struct serializations. Tuning cache format v2 / revision 3 rejects older entries. The
+struct serializations. Tuning cache format v2 / revision 7 rejects older entries. The
 CPU mask still has to be available in the process affinity when the workspace
 is created.
 
@@ -348,6 +361,11 @@ that result.  Applications that manage paths themselves can use
 The `tune_quant_matmul` CLI enables this cache by default.  Use
 `--cache-path FILE` for an explicit file, `--refresh-cache` to replace an entry,
 or `--no-cache` for the original always-tune behavior.
+
+For W8, the tuner builds the CPU reference on a dedicated thread with the
+selected CPU mask. Within one family search, all K partitions of the same
+M share the reference and calibration tensors. A fully cached M skips this
+work. Memory for the tensors is released before moving to the next M.
 
 For changing LLM sequence lengths, family autotune accepts a list of M values
 and optional relative call frequencies.  It selects one common K tile for the

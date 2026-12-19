@@ -23,6 +23,39 @@ static void timing() {
     CHECK(rknpu2_matmul_open::tune::fixed_npu_mask(7,65,64)==3);
     CHECK(rknpu2_matmul_open::tune::fixed_npu_mask(7,65,32)==7);
 }
+static void w8_errors(rk_npu_ctx& ctx, const std::string& path) {
+    using namespace rknpu2_matmul_open::tune;
+    const auto before = process_cpu_mask();
+    const auto allowed = first_cpu_mask(preferred_cpus(before), 1);
+    rk_npu_matmul_strategy fast[2]{};
+    rk_npu_matmul_autotune_config c{};
+    rk_npu_matmul_autotune_config_init(&c, 129, 32, 32);
+    c.allowed_cpu_core_mask = allowed;
+    const int rows[] = {1, 129};
+    rk_npu_matmul_family_autotune_config family{};
+    rk_npu_matmul_family_autotune_config_init(&family, c.N, c.K, 2, rows);
+    family.allowed_cpu_core_mask = allowed;
+    rk_npu_matmul_family_summary summary{};
+    for (bool reduce : {true, false}) {
+        setenv("RK_NPU_I8_NPU_REDUCE", reduce ? "1" : "0", 1);
+        // Invalid backend shapes fail before even the valid M1 can allocate.
+        // Otherwise the fake fd fails in weight preparation, before submit.
+        const int expected = reduce ? RK_NPU_ERR_PARAM : RK_NPU_ERR_IOCTL;
+        CHECK(rk_npu_i8i8i32_autotune(&ctx, &c, fast, nullptr) == expected);
+        CHECK(rk_npu_i8i8i32_autotune_family(&ctx, &family, &summary, fast,
+                                              nullptr, nullptr) == expected);
+        CHECK(rk_npu_matmul_autotune_family_cached(&ctx, &family, RK_NPU_MATMUL_I8I8I32,
+            path.c_str(), 0, &summary, fast, nullptr, nullptr, nullptr, nullptr) == expected);
+        CHECK(process_cpu_mask() == before);
+    }
+    c.M = 1;
+    c.K = 131072;
+    setenv("RK_NPU_W8A8_NPU_DEQUANT", "1", 1);
+    CHECK(rk_npu_f32i8f32_dynamic_autotune(&ctx, &c, fast, nullptr) == RK_NPU_ERR_PARAM);
+    unsetenv("RK_NPU_W8A8_NPU_DEQUANT");
+    unsetenv("RK_NPU_I8_NPU_REDUCE");
+}
+
 static void w8_cache(rk_npu_ctx& ctx,const std::string& path) {
     rk_npu_matmul_autotune_config c;rk_npu_matmul_autotune_config_init(&c,1,64,64);
     c.allowed_npu_core_mask=1;c.allowed_cpu_core_mask=rknpu2_matmul_open::tune::first_cpu_mask(rknpu2_matmul_open::tune::preferred_cpus(rknpu2_matmul_open::tune::process_cpu_mask()),1);
@@ -32,12 +65,17 @@ static void w8_cache(rk_npu_ctx& ctx,const std::string& path) {
     CHECK(!rk_npu_matmul_autotune_cache_save(&ctx,path.c_str(),s.op_kind,&c,&s,&s));
     std::ifstream in(path);std::string magic,key;std::getline(in,magic);std::getline(in,key);
     CHECK(magic=="rk_npu_matmul_tuning_cache_v2");
-    std::ostringstream expected;expected<<"key 2 6 "<<ctx.driver_version<<" 0 1 64 64 1 "
+    std::ostringstream expected;expected<<"key 2 7 "<<ctx.driver_version<<" 0 1 64 64 1 "
         <<c.allowed_cpu_core_mask<<" 2 8 3 500 0";
     CHECK(key==expected.str());
     rk_npu_matmul_strategy f{},stable{};
     CHECK(!rk_npu_matmul_autotune_cache_load(&ctx,path.c_str(),s.op_kind,&c,&f,&stable));
     CHECK(f.total_us==3.5 && stable.robust_us==4.5);
+    // Older timing data describes the preceding M tiles and CBUF policy.
+    std::string payload((std::istreambuf_iterator<char>(in)), {});
+    {std::ofstream out(path); out<<magic<<'\n'<<"key 2 6 "<<key.substr(8)<<'\n'<<payload;}
+    CHECK(rk_npu_matmul_autotune_cache_load(&ctx,path.c_str(),s.op_kind,&c,&f,&stable)==RK_NPU_ERR_CACHE_MISS);
+    CHECK(!rk_npu_matmul_autotune_cache_save(&ctx,path.c_str(),s.op_kind,&c,&s,&s));
     {std::ofstream out(path,std::ios::app);out<<"junk";}
     CHECK(rk_npu_matmul_autotune_cache_load(&ctx,path.c_str(),s.op_kind,&c,&f,&stable)==RK_NPU_ERR_CACHE_MISS);
     // Floating CPU / DPU-reduce / FP16-scale DPU-dequant caches are distinct,
@@ -75,7 +113,7 @@ static void w4_policy_cache(rk_npu_ctx& ctx,const std::string& path) {
     c=original;CHECK(!rknpu2_matmul_open::w4_tune::profile(c,b.data(),&scale,p));
     const auto r=rknpu2_matmul_open::w4_tune::resources(c);
     const uint64_t before=rknpu2_matmul_open::tune::process_cpu_mask();
-    CHECK(!rknpu2_matmul_open::w4_tune::on_worker(r,[&]{return rknpu2_matmul_open::tune::process_cpu_mask()==r.cpu?0:RK_NPU_ERR_PARAM;}));
+    CHECK(!rknpu2_matmul_open::tune::on_worker(r.cpu,[&]{return rknpu2_matmul_open::tune::process_cpu_mask()==r.cpu?0:RK_NPU_ERR_PARAM;}));
     CHECK(rknpu2_matmul_open::tune::process_cpu_mask()==before);
     const auto choices=rknpu2_matmul_open::w4_tune::candidates(c,p,r);CHECK(!choices.empty());
     for(const auto& cfg:choices) CHECK(cfg.config.pipeline>=0 && cfg.config.pipeline<=2 && p.certified(cfg.config.k_tile));
@@ -103,7 +141,7 @@ int main() {
     if(!dir) return 1;
     try {
         rk_npu_ctx ctx{};ctx.fd=-1;ctx.driver_version=0x908;
-        timing();w8_cache(ctx,std::string(dir)+"/w8");w4_policy_cache(ctx,std::string(dir)+"/w4");
+        timing();w8_errors(ctx,dir);w8_cache(ctx,std::string(dir)+"/w8");w4_policy_cache(ctx,std::string(dir)+"/w4");
         std::filesystem::remove_all(dir);
         std::puts("PASS shared scoring, fail-stop, W8 cache compatibility, W4 bounds/cache identity, affinity");
     } catch(const std::exception& e) {std::fprintf(stderr,"FAIL %s\n",e.what());std::filesystem::remove_all(dir);return 1;}

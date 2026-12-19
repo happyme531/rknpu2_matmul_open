@@ -83,7 +83,8 @@ typedef struct rk_npu_matmul_i8_batch_plan rk_npu_matmul_i8_batch_plan;
  * normal A layout, normal padded C layout, fp32 output, internal tiling. */
 void rk_npu_matmul_i8_config_init(rk_npu_matmul_i8_config* cfg, int M, int N, int K);
 
-/* Batched same-shape path.  cfg describes one batch item; B is the number of
+/* Batched same-shape path with one K wave (K <= 10240).
+ * cfg describes one batch item; B is the number of
  * independent GEMMs A[b]@B[b] concatenated in each packed device buffer.  This
  * legacy interface remains public until the MHA-specific BMM planner is
  * redesigned; it does not use the new single-GEMM autotuner. */
