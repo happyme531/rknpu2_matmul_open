@@ -1,4 +1,5 @@
 #include "rk_npu_moe_w8.h"
+#include "rk_npu_rocket.h"
 #include "rk_npu_trace.h"
 #include "rk_npu_matmul.h"
 #include "rk_npu_internal.h"
@@ -280,7 +281,10 @@ struct Commands {
         request.fence_fd=-1;request.iommu_domain_id=rk_npu_iommu_domain_id(d.domain);
         for(int core=0;core<cores;++core)
             request.subcore_task[cores==3?core+2:core]={start[core],count[core]};
-        if(ioctl(d.ctx->fd,IOCTL_SUBMIT,&request)<0)
+        if(rknpu2_matmul_open::rocket::is_rocket(d.ctx->fd)){
+            if(rknpu2_matmul_open::rocket::submit_rknpu(d.ctx->fd,&request)!=RK_NPU_OK)
+                throw Failure{RK_NPU_ERR_SUBMIT};
+        }else if(ioctl(d.ctx->fd,IOCTL_SUBMIT,&request)<0)
             throw Failure{RK_NPU_ERR_SUBMIT};
         return size_t(total);
     }

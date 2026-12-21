@@ -1,4 +1,5 @@
 #include "rk_npu_trace.h"
+#include "rk_npu_rocket.h"
 #include "rk_npu_attention_f16_internal.h"
 #include "rk_npu_matmul_f16.h"
 #include "rk_npu_attention_f16_lut.h"
@@ -159,6 +160,11 @@ Graph::Graph(rk_npu_iommu_domain* d,const rk_npu_attention_f16_config& c,int qr,
         c.mask_mode==RK_NPU_ATTENTION_F16_CAUSAL && rows==32 && m==128 &&
         shape.group==4 && !shape.shared_kv && !shape.balanced_heads;
 #endif
+    // Rocket maps every BO cached: a "write-combine" exponent buffer is just
+    // a buffer the backend must clean and invalidate whole around every
+    // submit (decode included, once prefill has grown it). Use the cached
+    // exponent and its ranged syncs instead.
+    if(stream_scores && rknpu2_matmul_open::rocket::is_rocket(d->ctx->fd))stream_scores=false;
     if(reuse){q.swap(reuse->q);score.swap(reuse->score);mask.swap(reuse->mask);partial.swap(reuse->partial);
         regs.swap(reuse->regs);descriptors.swap(reuse->descriptors);sum.swap(reuse->sum);
         softmax_scratch.swap(reuse->softmax_scratch);
@@ -435,7 +441,9 @@ double Graph::submit(int stage){
     RK_NPU_TRACE_EVENT("rknpu.detail", "attention.graph_submit", "stage", stage,
         "query_rows", rows, "physical_M", m, "compute_length", span, "tasks", submitted_tasks,
         "npu_mask", s.core_mask);
-    if(ioctl(domain->ctx->fd,IOCTL_SUBMIT,&s)<0)throw DeviceError{{RK_NPU_ERR_SUBMIT}};
+    if(rknpu2_matmul_open::rocket::is_rocket(domain->ctx->fd)){
+        if(rknpu2_matmul_open::rocket::submit_rknpu(domain->ctx->fd,&s)!=RK_NPU_OK)throw DeviceError{{RK_NPU_ERR_SUBMIT}};
+    }else if(ioctl(domain->ctx->fd,IOCTL_SUBMIT,&s)<0)throw DeviceError{{RK_NPU_ERR_SUBMIT}};
     return s.hw_elapse_time/1000.;
 }
 void Graph::sync_scores(rk_npu_sync_dir direction){

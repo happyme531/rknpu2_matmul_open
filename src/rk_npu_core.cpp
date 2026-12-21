@@ -3,6 +3,7 @@
  * Used by every datapath module (rk_npu_matmul_i8.cpp, rk_npu_matmul_f16.cpp).
  */
 #include "rk_npu_internal.h"
+#include "rk_npu_rocket.h"
 
 #include <fcntl.h>
 #include <glob.h>
@@ -52,6 +53,19 @@ rk_npu_ctx* open_rknpu_device(const char* dev) {
     version.name = name;
     if (::ioctl(fd, rk_iowr<DrmVersion>(0x00), &version) < 0)
         return fail(errno);
+    if (version.name_len == 6 && std::memcmp(name, "rocket", 6) == 0) {
+        /* Mainline Rocket: no rknpu actions, one IOMMU domain per fd. */
+        rk_npu_ctx* ctx = new (std::nothrow) rk_npu_ctx{};
+        if (!ctx) return fail(ENOMEM);
+        ctx->fd = fd;
+        ctx->id = ctx_id(ctx);
+        /* Rocket has one IOMMU domain per fd: domain ids > 0 share it
+         * (the version only lifts the library's domain-0-only check). */
+        ctx->driver_version = 900;
+        ctx->iommu_enabled = true;
+        rknpu2_matmul_open::rocket::rocket_open(fd);
+        return ctx;
+    }
     if (version.name_len != 5 || std::memcmp(name, "rknpu", 5) != 0)
         return fail(ENODEV);
 
@@ -100,11 +114,7 @@ extern "C" rk_npu_ctx* rk_npu_open(const char* dev) {
 
     glob_t nodes{};
     const int rc = ::glob("/dev/dri/renderD*", 0, nullptr, &nodes);
-    if (rc != 0) {
-        ::globfree(&nodes);
-        errno = rc == GLOB_NOSPACE ? ENOMEM : ENODEV;
-        return nullptr;
-    }
+    if (rc != 0) ::globfree(&nodes), nodes = glob_t{};
     int error = ENODEV;
     rk_npu_ctx* ctx = nullptr;
     for (size_t i = 0; i < nodes.gl_pathc; ++i) {
@@ -113,13 +123,23 @@ extern "C" rk_npu_ctx* rk_npu_open(const char* dev) {
         if (errno != ENODEV) error = errno;
     }
     ::globfree(&nodes);
+    if (!ctx) {
+        glob_t accel{};
+        if (::glob("/dev/accel/accel*", 0, nullptr, &accel) == 0)
+            for (size_t i = 0; i < accel.gl_pathc && !ctx; ++i)
+                ctx = open_rknpu_device(accel.gl_pathv[i]);
+        ::globfree(&accel);
+    }
     if (!ctx) errno = error;
     return ctx;
 }
 
 extern "C" void rk_npu_close(rk_npu_ctx* ctx) {
     if (!ctx) return;
-    if (ctx->fd >= 0) ::close(ctx->fd);
+    if (ctx->fd >= 0) {
+        rknpu2_matmul_open::rocket::rocket_close(ctx->fd);
+        ::close(ctx->fd);
+    }
     delete ctx;
 }
 
@@ -222,6 +242,27 @@ int rknpu2_matmul_open::detail::alloc_mem(rk_npu_iommu_domain* domain, uint64_t 
     if (!domain || !domain->ctx || !out || size == 0) return RK_NPU_ERR_PARAM;
     rk_npu_ctx* ctx = domain->ctx;
     std::memset(out, 0, sizeof(*out));
+    if (rknpu2_matmul_open::rocket::is_rocket(ctx->fd)) {
+        void* va = nullptr;
+        const int rc = rknpu2_matmul_open::rocket::create_bo(
+            ctx->fd, size, (alloc_flags & RK_NPU_MEM_CACHEABLE) != 0,
+            &out->handle, &out->dma_addr, &va);
+        if (rc != RK_NPU_OK) return rc;
+        /* Rocket BOs are cached shmem: the library's syncs become
+         * PREP_BO/FINI_BO. obj_addr = the mapping (see rk_npu_rocket.h). */
+        out->flags = RK_NPU_MEM_F_OWN_RKNPU | RK_NPU_MEM_F_MAPPED | RK_NPU_MEM_F_CACHEABLE;
+        out->vaddr = va;
+        out->obj_addr = (uint64_t)(uintptr_t)va;
+        out->size = out->capacity = size;
+        out->ctx_id = ctx->id;
+        out->iommu_domain_id = domain->id;
+        account_create(ctx, *out);
+        if (out->dma_addr > UINT32_MAX || size - 1 > UINT32_MAX - out->dma_addr) {
+            rk_npu_mem_free(ctx, out);
+            return RK_NPU_ERR_DOMAIN;
+        }
+        return RK_NPU_OK;
+    }
     rknpu_mem_create request{};
     request.flags = alloc_flags;
     request.size = size;
@@ -266,6 +307,29 @@ extern "C" int rk_npu_mem_import_dmabuf(
         return RK_NPU_ERR_PARAM;
     rk_npu_ctx* ctx = domain->ctx;
     std::memset(out, 0, sizeof(*out));
+    if (rknpu2_matmul_open::rocket::is_rocket(ctx->fd)) {
+        drm_prime_handle rp; std::memset(&rp, 0, sizeof(rp));
+        rp.fd = dmabuf_fd;
+        if (ioctl(ctx->fd, IOCTL_PRIME_FD_TO_HANDLE, &rp) < 0) return RK_NPU_ERR_IOCTL;
+        uint64_t dma = 0;
+        if (!rknpu2_matmul_open::rocket::find_bo(ctx->fd, rp.handle, &dma)) {
+            close_gem_handle(ctx->fd, rp.handle); /* foreign: no NPU mapping */
+            return RK_NPU_ERR_DOMAIN;
+        }
+        /* The same handle as the exporting BO: never closed through this
+         * import (see rk_npu_mem_free). */
+        out->handle = rp.handle;
+        out->flags = RK_NPU_MEM_F_OWN_RKNPU | RK_NPU_MEM_F_IMPORTED | RK_NPU_MEM_F_CACHEABLE;
+        out->dma_addr = dma;
+        out->obj_addr = (uint64_t)(uintptr_t)cpu_addr;
+        out->vaddr = cpu_addr;
+        if (cpu_addr) out->flags |= RK_NPU_MEM_F_MAPPED;
+        out->size = out->capacity = size;
+        out->ctx_id = ctx->id;
+        out->iommu_domain_id = domain->id;
+        account_create(ctx, *out);
+        return RK_NPU_OK;
+    }
 
     drm_prime_handle ph; std::memset(&ph, 0, sizeof(ph));
     ph.fd = dmabuf_fd;
@@ -334,6 +398,14 @@ extern "C" int rk_npu_mem_sync(rk_npu_ctx* ctx, const rk_npu_mem* mem, rk_npu_sy
     if (!ctx || !mem || !same_ctx(ctx, mem) ||
         !(dir == RK_NPU_SYNC_TO_DEVICE || dir == RK_NPU_SYNC_FROM_DEVICE))
         return RK_NPU_ERR_PARAM;
+    if (rknpu2_matmul_open::rocket::is_rocket(ctx->fd)) {
+        if (mem->flags & RK_NPU_MEM_F_VIEW)
+            return rknpu2_matmul_open::rocket::sync_range(ctx->fd, mem->handle, mem->vaddr,
+                                                          mem->size,
+                                                          dir == RK_NPU_SYNC_TO_DEVICE);
+        return rknpu2_matmul_open::rocket::sync_bo(ctx->fd, mem->handle,
+                                                   dir == RK_NPU_SYNC_TO_DEVICE);
+    }
     rknpu_mem_sync s; std::memset(&s, 0, sizeof(s));
     s.flags = (uint32_t)dir;
     s.obj_addr = mem->obj_addr;
@@ -350,6 +422,15 @@ extern "C" int rk_npu_mem_free(rk_npu_ctx* ctx, rk_npu_mem* mem) {
         return RK_NPU_OK;
     }
     if (!same_ctx(ctx, mem)) return RK_NPU_ERR_PARAM;
+    if (rknpu2_matmul_open::rocket::is_rocket(ctx->fd)) {
+        if (!(mem->flags & RK_NPU_MEM_F_IMPORTED))
+            rknpu2_matmul_open::rocket::destroy_bo(ctx->fd, mem->handle, mem->vaddr, mem->capacity);
+        auto& memory = ctx->memory[mem->iommu_domain_id];
+        memory.live_bytes.fetch_sub(mem->capacity, std::memory_order_relaxed);
+        memory.destroys.fetch_add(1, std::memory_order_relaxed);
+        std::memset(mem, 0, sizeof(*mem));
+        return RK_NPU_OK;
+    }
 
     if ((mem->flags & RK_NPU_MEM_F_MAPPED) && mem->vaddr &&
         !(mem->flags & RK_NPU_MEM_F_IMPORTED))
@@ -478,6 +559,8 @@ namespace rknpu2_matmul_open::detail {
 int do_submit(int fd, uint64_t task_obj_addr, int num_tasks,
               uint32_t iommu_domain_id, uint32_t timeout_ms) {
     if (iommu_domain_id >= RK_NPU_IOMMU_DOMAIN_COUNT) return RK_NPU_ERR_PARAM;
+    if (rocket::is_rocket(fd))
+        return rocket::submit(fd, task_obj_addr, 0, num_tasks, timeout_ms, nullptr);
     rknpu_submit s; std::memset(&s, 0, sizeof(s));
     s.flags       = RKNPU_JOB_PC | RKNPU_JOB_PINGPONG;
     s.timeout     = timeout_ms;
@@ -516,6 +599,10 @@ int do_submit_multicore(int fd, uint64_t task_obj_addr, int num_tasks,
         covered += task_count[core];
     }
     if (covered != (uint32_t)num_tasks) return RK_NPU_ERR_PARAM;
+    /* Rocket: one core per job; the per-core slices run back to back. */
+    if (rocket::is_rocket(fd))
+        return rocket::submit_slices(fd, task_obj_addr, task_start, task_count, core_count,
+                                     timeout_ms, hardware_ns);
 
     rknpu_submit s; std::memset(&s, 0, sizeof(s));
     s.flags         = RKNPU_JOB_PC | RKNPU_JOB_PINGPONG;
