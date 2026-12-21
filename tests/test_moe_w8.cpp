@@ -47,6 +47,40 @@ static double relative(const std::vector<float>& got,const std::vector<float>& e
     for(size_t i=0;i<got.size();++i){require(std::isfinite(got[i]),"nonfinite output");double x=double(got[i])-expected[i];d+=x*x;n+=double(expected[i])*expected[i];}
     return n?std::sqrt(d/n):(d?INFINITY:0);
 }
+static void short_routes(rk_npu_iommu_domain* domain,bool w4) {
+    // W8 also permits a final 32-channel tile. Alternate row and channel
+    // partitioning on the same workspace with different active experts.
+    const int h=w4?256:224,n=64,top=8,rows=6;
+    rk_npu_moe_w8_config cfg{};
+    rk_npu_moe_w8_config_init(&cfg,h,n,top,0,top,rows);
+    std::vector<int8_t> gate(h*2*n,1),down(n*h,1),x(rows*h,1);
+    std::vector<float> gs(2*n,1.f/h),scales(rows,.25f),routes(rows*top);
+    std::vector<std::vector<float>> ds(top,std::vector<float>(h));
+    std::vector<rk_npu_moe_w8_expert> bank(top);
+    for(int e=0;e<top;++e) {
+        for(int j=0;j<h;++j)ds[e][j]=float(1+e+j%11)/n;
+        bank[e]={gate.data(),gs.data(),down.data(),ds[e].data()};
+    }
+    std::vector<int32_t> ids(rows*top);
+    for(int i=0;i<rows*top;++i)ids[i]=(i+i/top)%top;
+    const auto create_weights=w4?rk_npu_moe_w4_weights_create:rk_npu_moe_w8_weights_create;
+    const auto create_workspace=w4?rk_npu_moe_w4_workspace_create:rk_npu_moe_w8_workspace_create;
+    auto* weights=create_weights(domain,&cfg.weights,bank.data());
+    cfg.cpu_threads=1;auto* serial=create_workspace(domain,&cfg);
+    cfg.cpu_threads=4;auto* parallel=create_workspace(domain,&cfg);
+    require(weights&&serial&&parallel,"short route workspaces");
+    for(int m:{1,3,6,2,1}) {
+        for(int i=0;i<m*top;++i)routes[i]=i%top<m?0.f:1.f/(i+3);
+        std::vector<float> expected(m*h),actual(m*h,std::numeric_limits<float>::quiet_NaN());
+        check(rk_npu_moe_w8_run_quantized(serial,weights,m,x.data(),scales.data(),
+                                          ids.data(),routes.data(),expected.data(),nullptr));
+        check(rk_npu_moe_w8_run_quantized(parallel,weights,m,x.data(),scales.data(),
+                                          ids.data(),routes.data(),actual.data(),nullptr));
+        require(actual==expected,"short top-8 combine differs from one thread");
+    }
+    rk_npu_moe_w8_workspace_free(parallel);rk_npu_moe_w8_workspace_free(serial);
+    rk_npu_moe_w8_weights_free(weights);
+}
 // Keep the large routed bank out of the small default smoke test.
 static void skewed_routes(rk_npu_iommu_domain* domain,int hidden,int experts,int gate_tasks,int down_tasks) {
     constexpr int rows=256,top=8,n=32;
@@ -89,6 +123,7 @@ int main(int argc,char** argv) try {
     const auto create_workspace=w4?rk_npu_moe_w4_workspace_create:rk_npu_moe_w8_workspace_create;
     auto* ctx=rk_npu_open(nullptr);require(ctx,"open NPU");
     auto* domain=rk_npu_iommu_domain_create(ctx,15);require(domain,"create domain");
+    if(argc==1){short_routes(domain,false);short_routes(domain,true);}
     if(argc>1 && std::string(argv[1])=="--route-capacity") {
         skewed_routes(domain,7936,512,640,512);
         skewed_routes(domain,9728,128,768,256);

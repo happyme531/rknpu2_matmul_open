@@ -146,9 +146,7 @@ struct Commands {
             descriptor.enable_mask=24;descriptor.int_mask=0x300;descriptor.int_clear=0x1ffff;
         }
     }
-    size_t build_gather(const std::vector<rknpu2_matmul_open::detail::I8GroupItem>& items,
-                        const std::vector<std::vector<I8Copy>>& copies) {
-        if(items.size()!=copies.size())throw std::runtime_error("copy/job count mismatch");
+    size_t build_gather(const std::array<std::vector<I8Copy>,3>& copies) {
         prepare_copies();
         // A separate copy submission completes gathering before GEMM starts.
         // Each physical core owns disjoint outputs.
@@ -163,19 +161,17 @@ struct Commands {
         size_t total=0;
         for(int core=0;core<3;++core) {
             start[core]=uint32_t(total);
-            for(size_t i=0;i<items.size();++i)if(items[i].core==core) {
-                for(const auto& copy:copies[i]) {
-                    validate_i8_copy(copy);
-                    if(total>=capacity)throw std::runtime_error("copy count exceeds arena");
-                    auto* slot=commands+total*copy_slot_qwords;
-                    const uint32_t channels=uint32_t(copy.channels-1),stride=uint32_t(copy.destination_rows*16);
-                    const std::array<uint32_t,7> values{uint32_t(copy.destination),stride,(channels<<16)|channels,
-                        channels,stride,channels,uint32_t(copy.source)};
-                    for(size_t field=0;field<copy_patch.size();++field) {
-                        slot[copy_patch[field]]=copy_tags[field]|(uint64_t(values[field])<<16);
-                    }
-                    ++total;
+            for(const auto& copy:copies[core]) {
+                validate_i8_copy(copy);
+                if(total>=capacity)throw std::runtime_error("copy count exceeds arena");
+                auto* slot=commands+total*copy_slot_qwords;
+                const uint32_t channels=uint32_t(copy.channels-1),stride=uint32_t(copy.destination_rows*16);
+                const std::array<uint32_t,7> values{uint32_t(copy.destination),stride,(channels<<16)|channels,
+                    channels,stride,channels,uint32_t(copy.source)};
+                for(size_t field=0;field<copy_patch.size();++field) {
+                    slot[copy_patch[field]]=copy_tags[field]|(uint64_t(values[field])<<16);
                 }
+                ++total;
             }
             count[core]=uint32_t(total)-start[core];
             if(count[core]) {
@@ -589,6 +585,9 @@ struct Workspace {
     std::vector<std::vector<Assignment>> groups;
     std::vector<Assignment> ordered;
     std::vector<Job> jobs;
+    std::vector<rknpu2_matmul_open::detail::I8GroupItem> gi,di,g4,d4;
+    std::array<std::vector<I8Copy>,3> copies;
+    std::vector<MiddleItem> middle_items;
     std::vector<GemmTask> gate_items;
     std::vector<GemmTask> shared_gate_items,shared_down_items;
     std::vector<int8_t> input_codes;
@@ -733,7 +732,10 @@ struct Workspace {
             t.combine_us+=us(at);
             return;
         }
-        std::stable_sort(jobs.begin(),jobs.end(),[](const Job& a,const Job& b){return a.rows>b.rows;});
+        // Offset preserves construction order for equal-sized jobs without a sort buffer.
+        std::sort(jobs.begin(),jobs.end(),[](const Job& a,const Job& b){
+            return a.rows!=b.rows?a.rows>b.rows:a.offset<b.offset;
+        });
         std::array<size_t,3> cost{};
         for(auto& j:jobs) {
             j.core=int(std::min_element(cost.begin(),cost.begin()+cores)-cost.begin());
@@ -751,8 +753,9 @@ struct Workspace {
             if(w4 && rows==1 && j.rows==1)j.ga=j.w4?input4.view(H,H):input.view(0,H);
         }
         t.schedule_us+=us(at);at=Clock::now();
-        std::vector<rknpu2_matmul_open::detail::I8GroupItem> gi,di,g4,d4,all;std::vector<std::vector<I8Copy>> copies(jobs.size());
-        std::vector<MiddleItem> middle;middle.reserve(npu?size_t(rows)*slots*2:0);
+        gi.clear();di.clear();g4.clear();d4.clear();
+        for(auto& list:copies)list.clear();
+        middle_items.clear();
         // Resize once before storing pointers in g4; retain the arena between calls.
         if(w4)gate_items.resize(gate_tasks);
         if(mixed_chain) {
@@ -761,9 +764,7 @@ struct Workspace {
             shared_down_items.resize(shared_tasks);
         }
         size_t gate_index=0,shared_index=0;
-        for(size_t index=0;index<jobs.size();++index) {
-            auto& j=jobs[index];
-            all.push_back({&j.gcfg,&j.ga,&weights.gw[j.expert],&j.gc,j.core});
+        for(auto& j:jobs) {
             if(j.w4) {
                 const int gate_k_tile=weights.gate_tiles[j.expert];
                 for(int wave=0;wave<j.gate_waves;++wave) {
@@ -775,7 +776,7 @@ struct Workspace {
                     item.output=result.view(size_t(j.partial_row+wave*j.rows)*2*N*4,size_t(j.rows)*2*N*4);
                     g4.push_back({&item.config,&item.input,&item.weight,&item.output,j.core});
                 }
-            } else if(!mixed_chain)gi.push_back(all.back());
+            } else if(!mixed_chain)gi.push_back({&j.gcfg,&j.ga,&weights.gw[j.expert],&j.gc,j.core});
             if(j.w4)d4.push_back({&j.dcfg,&j.da,&weights.dw[j.expert],&j.dc,j.core});
             else if(!mixed_chain)di.push_back({&j.dcfg,&j.da,&weights.dw[j.expert],&j.dc,j.core});
             else {
@@ -805,14 +806,14 @@ struct Workspace {
                 const int token=ordered[j.offset+row].token;int run=1;
                 if(j.w4) {
                     const auto src=input4.mem.dma_addr+size_t(token)*H,dst=j.ga.dma_addr+size_t(row)*32;
-                    copies[index].push_back({src,dst,H/2,2*j.rows});
-                    copies[index].push_back({src+H/2,dst+16,H/2,2*j.rows});
+                    copies[j.core].push_back({src,dst,H/2,2*j.rows});
+                    copies[j.core].push_back({src+H/2,dst+16,H/2,2*j.rows});
                     ++row;continue;
                 }
                 while(!native && (run+1)*H<=I8_COPY_MAX_CHANNELS && row+run<j.rows && ordered[j.offset+row+run].token==token+run)++run;
                 for(int first=0;first<run*H;first+=I8_COPY_MAX_CHANNELS) {
                     const int width=std::min(I8_COPY_MAX_CHANNELS,run*H-first);
-                    copies[index].push_back({input.mem.dma_addr+size_t(token)*H+first,
+                    copies[j.core].push_back({input.mem.dma_addr+size_t(token)*H+first,
                         j.ga.dma_addr+size_t(row)*(native?16:H)+size_t(first)*(native?j.rows:1),width,native?j.rows:1});
                 }
                 row+=run;
@@ -820,14 +821,14 @@ struct Workspace {
             if(npu)for(int row=0;row<j.rows;++row) {
                 const float scale=scales[ordered[j.offset+row].token];
                 const uint64_t base=weights.coeff.mem.dma_addr+size_t(j.expert)*6144,src=j.gc.dma_addr+size_t(row)*16,dest=uint64_t(j.offset+row)*N*4;
-                middle.push_back({j.core,j.rows,src,base,middle_gate.mem.dma_addr+dest,scale,true});
-                middle.push_back({j.core,j.rows,src+size_t(N)*j.rows*4,base+4096,middle_up.mem.dma_addr+dest,scale,false});
+                middle_items.push_back({j.core,j.rows,src,base,middle_gate.mem.dma_addr+dest,scale,true});
+                middle_items.push_back({j.core,j.rows,src+size_t(N)*j.rows*4,base+4096,middle_up.mem.dma_addr+dest,scale,false});
             }
         }
-        t.gather_tasks+=uint32_t(gather_cmd.build_gather(all,copies));
+        t.gather_tasks+=uint32_t(gather_cmd.build_gather(copies));
         if(has_w8){gate_cmd.build(gi);down_cmd.build(di);}
         if(w4){gate4_cmd.build_i4(g4,mixed_chain?&gate_cmd:nullptr);down4_cmd.build_i4(d4,mixed_chain?&down_cmd:nullptr);}
-        if(npu)t.middle_tasks+=uint32_t(middle_cmd.build_middle(middle,cores));
+        if(npu)t.middle_tasks+=uint32_t(middle_cmd.build_middle(middle_items,cores));
         t.build_us+=us(at);at=Clock::now();
         if(!synced) {
             if(has_w8)input.sync(size_t(rows)*H,RK_NPU_SYNC_TO_DEVICE);
@@ -881,13 +882,14 @@ struct Workspace {
         t.down_us+=us(at);at=Clock::now();result.sync(assignments*H*4,RK_NPU_SYNC_FROM_DEVICE);
         t.sync_us+=us(at);at=Clock::now();
         workers(threads,[&](int worker){
-            // For short top-16 decode, distribute disjoint channel tiles
+            // For short decode batches, distribute disjoint channel tiles
             // instead of leaving most workers idle. Keep rank order intact.
-            const bool by_channel=top>8 && rows<threads;
+            const bool by_channel=top>=4 && rows<threads;
             const int first=by_channel?0:rows*worker/threads;
             const int last=by_channel?rows:rows*(worker+1)/threads;
-            const int begin_col=by_channel?(H/64*worker/threads)*64:0;
-            const int end_col=by_channel?(H/64*(worker+1)/threads)*64:H;
+            const int tiles=ceil_div(H,64);
+            const int begin_col=by_channel?(tiles*worker/threads)*64:0;
+            const int end_col=by_channel?(tiles*(worker+1)/threads)*64:H;
             for(int t0=first;t0<last;t0+=4)for(int n0=begin_col;n0<end_col;n0+=64)
             for(int token=t0;token<std::min(last,t0+4);++token)for(int n=n0;n<std::min(H,n0+64);n+=4) {
 #if defined(__aarch64__)
